@@ -79,19 +79,27 @@ Pause / Resume                          Compress Folder...       Settings...
                                         Open Output Folder
 ```
 
-**Screenshots.** Win+Shift+S and Print Screen put an image on the clipboard; Win+Print Screen and
-the Snipping Tool save files. Windows has no single "screenshot taken" event, so MediaCompact
-watches both the clipboard and your Screenshots folder. No keyboard hook is installed.
+**Paste a screenshot as a file.**
 
-**Clipboard.** By default your clipboard is left alone and the smaller copy is kept in a cache (50 MB,
-24 hours). Press **Ctrl+Alt+Shift+C** (or use the menu) to put the latest optimized image, as a
-file *and* as PNG, on the clipboard. To do this automatically, open **Settings → Clipboard and
-general** and enable **Automatically put smaller pictures on the clipboard as files (Ctrl+V)**.
-After compression finishes, use Ctrl+V to paste the optimized PNG file into File Explorer or another
-app that accepts pasted files. Apps that accept PNG clipboard data can paste it as an image.
-This option takes precedence over the clipboard mode. With the option off, **Replace** puts only
-PNG image data on the clipboard. Both automatic options apply only while the copied image is still
-on the clipboard.
+1. Open **Settings → Clipboard and general**. Enable **Make pictures I copy to the clipboard smaller**
+   and **Paste copied pictures and screenshots as files (Ctrl+V)**, then save.
+2. To allow quality reduction, select a **Reduce quality** preset or a custom percentage under
+   **Settings → Quality**. The default quality setting keeps the image lossless.
+3. Press **Win+Shift+S** and select a region, press **Print Screen**, or copy an image from another app.
+4. Wait for MediaCompact to finish, then open the destination folder in **File Explorer** and press
+   **Ctrl+V**. Click inside the folder first if the address bar or search box has focus.
+
+MediaCompact tries to make a smaller PNG using your quality and size settings. If optimization
+is skipped, the captured PNG or BMP is still available to paste as a file. Repeat copies can reuse
+an existing optimized file. The app publishes the file only while that image is still on the
+clipboard. **Win+Print Screen** also saves directly to your Windows Screenshots folder, which
+MediaCompact can watch through **Settings → Folders**.
+
+**Clipboard controls.** Automatic file paste is off by default. Turn it off to use the selected
+clipboard mode. **Replace** publishes PNG image data after successful compression. **Preserve**
+keeps the original clipboard item and caches the smaller copy. You can also press
+**Ctrl+Alt+Shift+C** or choose **Copy Latest Optimized Image** from the tray menu to copy an optimized
+result as a file on demand.
 
 **Folders.** Each watched folder has its own rule: recursive or not, extensions, excluded folders
 (`node_modules`, `.git`, `build` and similar by default), size limits, mode, format, and where outputs
@@ -229,19 +237,39 @@ Template tokens: `{name} {suffix} {ext} {format} {saved_percent}`. Destinations:
   needs far more memory than lossless modes (about 32 bytes per pixel).
 - The online service integration has not been run against a real account.
 
-## Build
+## Build from source on Windows
 
-Rust stable 1.88 or newer (developed on 1.100; the code uses let-chains) with the MSVC toolchain.
+1. Install [Git for Windows](https://git-scm.com/download/win).
+2. Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio) with the **Desktop development with C++** workload, including the x64 MSVC tools and a Windows SDK. [Microsoft’s setup guide](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup)
+3. Install [Rust via rustup](https://rustup.rs/) and use the stable `x86_64-pc-windows-msvc` toolchain. The project requires Rust 1.88 or newer.
+
+Open PowerShell in the directory where you want the checkout.
 
 ```powershell
-powershell -File scripts\build.ps1          # fmt, clippy, tests, release build (locked)
-powershell -File scripts\package.ps1        # releases\: exes, installer, portable zip, SHA256SUMS.txt
+git clone https://github.com/dipenparmar12/mediacompact.git
+Set-Location mediacompact
+rustup override set stable-x86_64-pc-windows-msvc
+rustup component add rustfmt clippy
+cargo build --release --locked
 ```
 
-If the linker reports `LNK1104` in a deeply nested folder, add `-TargetDir C:\mc-target`.
-Slower tests (a 1,000-file burst; the real clipboard) are `#[ignore]`d:
-`cargo test --release --test e2e -- --ignored --test-threads=1`. The regular build uses a separate
-tray instance. Quit MediaCompact before running the opt-in clipboard and hotkey tests.
+To try the new build, first choose **Exit** from the menu of any MediaCompact tray instance you
+already have open. Then run the new tray executable or use the command-line tool.
+
+```powershell
+Start-Process .\target\release\mediacompact-tray.exe
+.\target\release\mediacompact.exe --help
+```
+
+Run `powershell -File scripts\build.ps1` for formatting, linting, the regular test suite, and a
+release build. Run `powershell -File scripts\package.ps1` to regenerate `releases\` with the
+installer, portable ZIP, standalone executables, and SHA-256 checksums. If long paths cause linker
+error `LNK1104`, use `-TargetDir C:\mc-target` with either script.
+
+The regular tests use an isolated tray instance. For the opt-in tests that use the live clipboard
+and global hotkey, quit MediaCompact first and save anything you need from the clipboard. Run
+`cargo test --release --test e2e -- --ignored --test-threads=1` to run those tests and the slower
+end-to-end tests.
 
 Layout: `src/config.rs` settings; `src/compression/` codecs and verification (no UI code);
 `src/job.rs` per-file safety checks; `src/engine.rs` scheduling, dedup, governor, worker control;
