@@ -1,0 +1,690 @@
+//! Configuration: defaults from the PRD, validation, atomic save, per-folder overrides.
+//!
+//! A config that fails to parse or validate is reported as an error and never
+//! replaced with defaults, so user rules are not silently reset.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Eco,
+    Balanced,
+    Maximum,
+}
+
+impl Effort {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "eco" => Some(Self::Eco),
+            "balanced" => Some(Self::Balanced),
+            "maximum" => Some(Self::Maximum),
+            _ => None,
+        }
+    }
+
+    /// oxipng preset level (0-6). Eco stays cheap; Maximum is opt-in.
+    pub fn oxipng_level(self) -> u8 {
+        match self {
+            Self::Eco => 1,
+            Self::Balanced => 3,
+            Self::Maximum => 5,
+        }
+    }
+
+    /// libwebp lossless method (0 fast .. 6 slowest).
+    pub fn webp_method(self) -> i32 {
+        match self {
+            Self::Eco => 2,
+            Self::Balanced => 4,
+            Self::Maximum => 6,
+        }
+    }
+
+    /// Eco tries one candidate format; Balanced and Maximum may compare two, sequentially.
+    pub fn max_candidates(self) -> usize {
+        match self {
+            Self::Eco => 1,
+            _ => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Pixels, dimensions, bit depth, colour type and ancillary chunks preserved.
+    StrictLossless,
+    /// Pixels preserved; safe metadata removal and representation changes allowed.
+    PixelLossless,
+    /// Opt-in and NOT lossless: shrinks large images to `ai.max_edge` pixels. Outputs get the
+    /// `_ai_optimized` suffix so they can never be mistaken for lossless copies.
+    AiOptimized,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "strict" | "strict_lossless" => Some(Self::StrictLossless),
+            "pixel" | "pixel_lossless" => Some(Self::PixelLossless),
+            "ai" | "ai_optimized" => Some(Self::AiOptimized),
+            _ => None,
+        }
+    }
+}
+
+/// Settings of the AI-optimized mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ai {
+    /// The longer side is reduced to this many pixels (never enlarged).
+    pub max_edge: u32,
+}
+
+impl Default for Ai {
+    fn default() -> Self {
+        Self { max_edge: 1568 }
+    }
+}
+
+/// Suffix used for AI-optimized outputs regardless of the configured lossless suffix.
+pub const AI_SUFFIX: &str = "_ai_optimized";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    SmallestCompatible,
+    Png,
+    Webp,
+    /// Keep the source format where a lossless same-format optimizer exists (BMP becomes PNG).
+    Original,
+}
+
+impl Format {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "smallest" | "smallest_compatible" => Some(Self::SmallestCompatible),
+            "png" => Some(Self::Png),
+            "webp" => Some(Self::Webp),
+            "original" => Some(Self::Original),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMode {
+    /// Leave the clipboard unchanged; keep a compressed copy in the cache.
+    Preserve,
+    /// Replace the clipboard image with the verified compressed PNG.
+    Replace,
+    /// Leave the clipboard alone; the copy-latest hotkey/menu puts the compressed file on it.
+    SmartCopy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Clipboard {
+    pub enabled: bool,
+    pub mode: ClipboardMode,
+    pub save_original: bool,
+    pub cache_mb: u32,
+    pub retention_hours: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatterySaverAction {
+    /// Process in Eco mode while Windows battery saver is on.
+    Eco,
+    Pause,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Resources {
+    pub workers: u32,
+    pub queue_limit: u32,
+    pub memory_mb: u32,
+    pub min_free_ram_mb: u32,
+    pub min_free_disk_mb: u32,
+    pub timeout_seconds: u32,
+    /// Below this much free RAM processing is suspended (below `min_free_ram_mb` it is deferred).
+    pub suspend_free_ram_mb: u32,
+    /// New jobs wait while system CPU is above this percentage.
+    pub cpu_defer_percent: u32,
+    /// Hard CPU cap for each worker process (100 = no cap).
+    pub worker_cpu_percent: u32,
+    pub battery_saver: BatterySaverAction,
+    pub pause_on_battery: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Eligibility {
+    pub min_input_kb: u32,
+    pub min_savings_percent: u32,
+    pub min_savings_kb: u32,
+    pub max_input_mb: u32,
+    pub max_megapixels: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Storage {
+    pub permanent_output_budget_mb: u32,
+    pub history_limit: u32,
+    pub history_mb: u32,
+    pub logs_mb: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hotkeys {
+    /// Puts the latest optimized image on the clipboard. Empty disables the hotkey.
+    pub copy_latest: String,
+}
+
+/// Where a folder rule writes its outputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Destination {
+    /// Beside the original.
+    Same,
+    /// One central directory for everything.
+    Dedicated { path: String },
+    /// A child directory next to each original.
+    Subdir { name: String },
+    /// A directory that mirrors the watched tree.
+    Mirrored { path: String },
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_include() -> Vec<String> {
+    ["png", "bmp", "jpg", "jpeg", "webp"]
+        .map(String::from)
+        .into()
+}
+
+fn default_exclude_dirs() -> Vec<String> {
+    [
+        "node_modules",
+        ".git",
+        "target",
+        "build",
+        "dist",
+        "obj",
+        "__pycache__",
+    ]
+    .map(String::from)
+    .into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FolderRule {
+    pub path: String,
+    pub enabled: bool,
+    pub recursive: bool,
+    pub include_extensions: Vec<String>,
+    pub exclude_extensions: Vec<String>,
+    pub exclude_dirs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_input_kb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_input_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_savings_percent: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_savings_kb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<Format>,
+    pub destination: Destination,
+    /// File name template, e.g. `{name}_compressed.{ext}`. Empty uses the global one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub template: String,
+    /// Delete generated outputs of this rule after this many days. Off unless set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<u32>,
+}
+
+impl Default for FolderRule {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            enabled: yes(),
+            recursive: false,
+            include_extensions: default_include(),
+            exclude_extensions: Vec::new(),
+            exclude_dirs: default_exclude_dirs(),
+            min_input_kb: None,
+            max_input_mb: None,
+            min_savings_percent: None,
+            min_savings_kb: None,
+            effort: None,
+            mode: None,
+            format: None,
+            destination: Destination::Same,
+            template: String::new(),
+            retention_days: None,
+        }
+    }
+}
+
+impl FolderRule {
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn extension_allowed(&self, path: &Path) -> bool {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        let ext = ext.to_ascii_lowercase();
+        let has = |list: &[String]| {
+            list.iter()
+                .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&ext))
+        };
+        has(&self.include_extensions) && !has(&self.exclude_extensions)
+    }
+
+    /// True if any directory between the rule root and the file is excluded.
+    pub fn in_excluded_dir(&self, file: &Path) -> bool {
+        let root = Path::new(&self.path);
+        let Ok(rel) = file.strip_prefix(root) else {
+            return false;
+        };
+        rel.parent().is_some_and(|dirs| {
+            dirs.components().any(|c| {
+                let name = c.as_os_str().to_string_lossy();
+                self.exclude_dirs
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&name))
+            })
+        })
+    }
+
+    /// The global config with this rule's overrides applied.
+    pub fn apply(&self, base: &Config) -> Config {
+        let mut c = base.clone();
+        let e = &mut c.eligibility;
+        e.min_input_kb = self.min_input_kb.unwrap_or(e.min_input_kb);
+        e.max_input_mb = self.max_input_mb.unwrap_or(e.max_input_mb);
+        e.min_savings_percent = self.min_savings_percent.unwrap_or(e.min_savings_percent);
+        e.min_savings_kb = self.min_savings_kb.unwrap_or(e.min_savings_kb);
+        c.effort = self.effort.unwrap_or(c.effort);
+        c.mode = self.mode.unwrap_or(c.mode);
+        c.format = self.format.unwrap_or(c.format);
+        if !self.template.is_empty() {
+            c.template = self.template.clone();
+        }
+        c
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub schema_version: u32,
+    pub startup: bool,
+    pub effort: Effort,
+    pub mode: Mode,
+    pub format: Format,
+    pub suffix: String,
+    /// Output file name template. Tokens: `{name}`, `{suffix}`, `{ext}`, `{format}`, `{saved_percent}`.
+    pub template: String,
+    pub clipboard: Clipboard,
+    pub ai: Ai,
+    pub folders: Vec<FolderRule>,
+    pub resources: Resources,
+    pub eligibility: Eligibility,
+    pub storage: Storage,
+    pub hotkeys: Hotkeys,
+    pub notifications: bool,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: ClipboardMode::Preserve,
+            save_original: false,
+            cache_mb: 50,
+            retention_hours: 24,
+        }
+    }
+}
+
+impl Default for Resources {
+    fn default() -> Self {
+        Self {
+            workers: 1,
+            queue_limit: 32,
+            memory_mb: 128,
+            min_free_ram_mb: 512,
+            min_free_disk_mb: 500,
+            timeout_seconds: 30,
+            suspend_free_ram_mb: 256,
+            cpu_defer_percent: 85,
+            worker_cpu_percent: 100,
+            battery_saver: BatterySaverAction::Eco,
+            pause_on_battery: false,
+        }
+    }
+}
+
+impl Default for Eligibility {
+    fn default() -> Self {
+        Self {
+            min_input_kb: 100,
+            min_savings_percent: 5,
+            min_savings_kb: 10,
+            max_input_mb: 50,
+            max_megapixels: 20,
+        }
+    }
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Self {
+            permanent_output_budget_mb: 250,
+            history_limit: 500,
+            history_mb: 2,
+            logs_mb: 2,
+        }
+    }
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            copy_latest: "ctrl+alt+shift+c".into(),
+        }
+    }
+}
+
+pub const DEFAULT_TEMPLATE: &str = "{name}{suffix}.{ext}";
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            startup: false,
+            effort: Effort::Eco,
+            mode: Mode::StrictLossless,
+            format: Format::SmallestCompatible,
+            suffix: "_compressed".into(),
+            template: DEFAULT_TEMPLATE.into(),
+            clipboard: Clipboard::default(),
+            ai: Ai::default(),
+            folders: Vec::new(),
+            resources: Resources::default(),
+            eligibility: Eligibility::default(),
+            storage: Storage::default(),
+            hotkeys: Hotkeys::default(),
+            notifications: false,
+        }
+    }
+}
+
+fn in_range(name: &str, v: u32, lo: u32, hi: u32) -> Result<(), String> {
+    if (lo..=hi).contains(&v) {
+        Ok(())
+    } else {
+        Err(format!("{name} must be between {lo} and {hi} (got {v})"))
+    }
+}
+
+const BAD_NAME_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
+/// A suffix is appended to a file stem, so it must be a harmless filename fragment.
+pub fn validate_suffix(s: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > 32 {
+        return Err("suffix must be 1-32 characters".into());
+    }
+    if s.contains("..")
+        || s.chars()
+            .any(|c| BAD_NAME_CHARS.contains(&c) || c.is_control())
+    {
+        return Err("suffix contains characters that are unsafe in file names".into());
+    }
+    if s.ends_with('.') || s.ends_with(' ') {
+        return Err("suffix must not end with a dot or space".into());
+    }
+    Ok(())
+}
+
+/// A template must contain `{name}` (so outputs stay tied to their source) and only known tokens.
+pub fn validate_template(t: &str) -> Result<(), String> {
+    if t.len() > 128 || !t.contains("{name}") {
+        return Err("template must contain {name} and be at most 128 characters".into());
+    }
+    if t.contains("..")
+        || t.chars()
+            .any(|c| (BAD_NAME_CHARS.contains(&c) && c != '{') || c.is_control())
+    {
+        return Err("template contains characters that are unsafe in file names".into());
+    }
+    let mut rest = t;
+    while let Some(i) = rest.find('{') {
+        let end = rest[i..].find('}').ok_or("unclosed { in template")? + i;
+        let token = &rest[i + 1..end];
+        if !["name", "suffix", "ext", "format", "saved_percent"].contains(&token) {
+            return Err(format!("unknown template token {{{token}}}"));
+        }
+        rest = &rest[end + 1..];
+    }
+    Ok(())
+}
+
+/// Renders a template into a file name (without directory). Values are sanitized by the caller.
+pub fn render_template(
+    t: &str,
+    name: &str,
+    suffix: &str,
+    ext: &str,
+    format: &str,
+    saved: u32,
+) -> String {
+    t.replace("{name}", name)
+        .replace("{suffix}", suffix)
+        .replace("{ext}", ext)
+        .replace("{format}", format)
+        .replace("{saved_percent}", &saved.to_string())
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported schema_version {} (this build understands {SCHEMA_VERSION})",
+                self.schema_version
+            ));
+        }
+        validate_suffix(&self.suffix)?;
+        validate_template(&self.template)?;
+        let r = &self.resources;
+        in_range("resources.workers", r.workers, 1, 16)?;
+        in_range("resources.queue_limit", r.queue_limit, 1, 1024)?;
+        in_range("resources.memory_mb", r.memory_mb, 16, 4096)?;
+        in_range("resources.min_free_ram_mb", r.min_free_ram_mb, 0, 65_536)?;
+        in_range(
+            "resources.suspend_free_ram_mb",
+            r.suspend_free_ram_mb,
+            0,
+            65_536,
+        )?;
+        in_range(
+            "resources.min_free_disk_mb",
+            r.min_free_disk_mb,
+            0,
+            10_000_000,
+        )?;
+        in_range("resources.timeout_seconds", r.timeout_seconds, 1, 3600)?;
+        in_range("resources.cpu_defer_percent", r.cpu_defer_percent, 10, 100)?;
+        in_range("resources.worker_cpu_percent", r.worker_cpu_percent, 5, 100)?;
+        let e = &self.eligibility;
+        in_range("eligibility.min_input_kb", e.min_input_kb, 0, 1_000_000)?;
+        in_range(
+            "eligibility.min_savings_percent",
+            e.min_savings_percent,
+            0,
+            100,
+        )?;
+        in_range("eligibility.min_savings_kb", e.min_savings_kb, 0, 1_000_000)?;
+        in_range("eligibility.max_input_mb", e.max_input_mb, 1, 1024)?;
+        in_range("eligibility.max_megapixels", e.max_megapixels, 1, 1000)?;
+        in_range("ai.max_edge", self.ai.max_edge, 64, 16_384)?;
+        in_range("clipboard.cache_mb", self.clipboard.cache_mb, 0, 10_000)?;
+        in_range(
+            "clipboard.retention_hours",
+            self.clipboard.retention_hours,
+            0,
+            24 * 365,
+        )?;
+        let s = &self.storage;
+        in_range(
+            "storage.permanent_output_budget_mb",
+            s.permanent_output_budget_mb,
+            0,
+            10_000_000,
+        )?;
+        in_range("storage.history_limit", s.history_limit, 0, 100_000)?;
+        in_range("storage.history_mb", s.history_mb, 0, 1024)?;
+        in_range("storage.logs_mb", s.logs_mb, 0, 1024)?;
+        for (i, f) in self.folders.iter().enumerate() {
+            let at = |m: &str| format!("folders[{i}]: {m}");
+            if f.path.trim().is_empty() {
+                return Err(at("path is empty"));
+            }
+            if !f.template.is_empty() {
+                validate_template(&f.template).map_err(|e| at(&e))?;
+            }
+            match &f.destination {
+                Destination::Subdir { name } => validate_suffix(name).map_err(|e| at(&e))?,
+                Destination::Dedicated { path } | Destination::Mirrored { path }
+                    if path.trim().is_empty() =>
+                {
+                    return Err(at("destination path is empty"));
+                }
+                _ => {}
+            }
+            if f.include_extensions.is_empty() {
+                return Err(at("include_extensions is empty"));
+            }
+        }
+        if !self.hotkeys.copy_latest.is_empty() {
+            parse_hotkey(&self.hotkeys.copy_latest)?;
+        }
+        Ok(())
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        // Editors (and PowerShell 5) may add a UTF-8 byte-order mark.
+        let text = text.trim_start_matches('\u{feff}');
+        let cfg: Config = serde_json::from_str(text).map_err(|e| format!("invalid config: {e}"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Loads `path`. A missing file yields defaults; an unreadable or invalid file is an error.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+
+    /// Writes the config via a temporary file in the same directory, then renames over the target.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        self.validate()?;
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        crate::storage::atomic_write(path, json.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// Hash of every setting that changes what a compression produces; part of the dedup key.
+    pub fn fingerprint(&self) -> String {
+        let key = format!(
+            "{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
+            self.effort,
+            self.mode,
+            self.format,
+            self.eligibility,
+            self.suffix,
+            self.template,
+            self.ai.max_edge
+        );
+        blake3::hash(key.as_bytes()).to_hex()[..16].to_string()
+    }
+}
+
+/// Modifier bit values match Win32 `MOD_*`.
+pub const MOD_ALT: u32 = 1;
+pub const MOD_CONTROL: u32 = 2;
+pub const MOD_SHIFT: u32 = 4;
+
+/// Parses `ctrl+alt+shift+c` into (modifiers, virtual key). Letters and digits only.
+pub fn parse_hotkey(s: &str) -> Result<(u32, u32), String> {
+    let mut mods = 0;
+    let mut key = None;
+    for part in s.split('+').map(|p| p.trim().to_ascii_lowercase()) {
+        match part.as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "alt" => mods |= MOD_ALT,
+            "shift" => mods |= MOD_SHIFT,
+            p if p.len() == 1 && p.as_bytes()[0].is_ascii_alphanumeric() => {
+                if key
+                    .replace(u32::from(p.as_bytes()[0].to_ascii_uppercase()))
+                    .is_some()
+                {
+                    return Err("hotkey has more than one key".into());
+                }
+            }
+            other => return Err(format!("unsupported hotkey part '{other}'")),
+        }
+    }
+    match (mods, key) {
+        (0, _) => Err("hotkey needs at least one modifier (ctrl, alt, shift)".into()),
+        (m, Some(k)) => Ok((m, k)),
+        _ => Err("hotkey needs a key".into()),
+    }
+}
+
+/// Where settings, index, logs and cache live: next to the exe in portable mode
+/// (a `portable.txt` file beside it), otherwise `%LOCALAPPDATA%\MediaCompact`.
+/// `MEDIACOMPACT_DATA_DIR` overrides both (used by tests).
+pub fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("MEDIACOMPACT_DATA_DIR") {
+        return PathBuf::from(d);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir.join("portable.txt").exists()
+    {
+        return dir.join("data");
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("MediaCompact"))
+        .unwrap_or_else(|| PathBuf::from("MediaCompact-data"))
+}
+
+pub fn default_config_path() -> PathBuf {
+    data_dir().join("config.json")
+}

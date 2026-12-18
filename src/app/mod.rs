@@ -1,0 +1,530 @@
+//! The tray application: one hidden window owns the tray icon, clipboard listener, hotkey and
+//! power notifications; background threads run the queue, folder watchers and the IPC pipe.
+//! The message loop blocks in `GetMessageW`, so an idle app uses no CPU.
+
+pub mod clipboard;
+pub mod icon;
+pub mod settings;
+pub mod startup;
+pub mod tray;
+pub mod watcher;
+pub mod win;
+
+use crate::config::{self, Config, FolderRule};
+use crate::engine::{Engine, Overrides};
+use crate::ipc::{self, Req, Resp};
+use crate::job::Report;
+use crate::queue::{Job, Origin, Queue};
+use crate::storage::log;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+pub const WM_APP: u32 = 0x8000;
+pub const WM_TRAY: u32 = WM_APP + 1;
+pub const WM_SETTINGS: u32 = WM_APP + 2;
+pub const WM_RELOADED: u32 = WM_APP + 3;
+pub const WM_EXIT: u32 = WM_APP + 4;
+pub const WM_BALLOON: u32 = WM_APP + 5;
+pub const WM_STATE: u32 = WM_APP + 6;
+
+const BALLOON_MIN_INTERVAL: Duration = Duration::from_secs(15);
+
+pub struct App {
+    pub engine: Arc<Engine>,
+    pub queue: Arc<Queue>,
+    pub cfg_path: PathBuf,
+    hwnd: AtomicIsize,
+    /// Clipboard sequence number of our own last write; updates with this number are ignored.
+    pub self_seq: AtomicU32,
+    watchers: Mutex<watcher::Watchers>,
+    balloon: Mutex<Option<(String, String)>>,
+    last_balloon: Mutex<Option<Instant>>,
+    dispatchers: AtomicUsize,
+    /// A config file that failed validation at start: saving settings must back it up first.
+    pub config_was_invalid: bool,
+}
+
+static APP: OnceLock<Arc<App>> = OnceLock::new();
+
+pub fn app() -> &'static Arc<App> {
+    APP.get().expect("app initialised before the window exists")
+}
+
+impl App {
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd.load(Ordering::Relaxed) as HWND
+    }
+
+    pub fn hwnd_store(&self, h: HWND) {
+        self.hwnd.store(h as isize, Ordering::Relaxed);
+    }
+
+    pub fn post(&self, msg: u32) {
+        // SAFETY: posting to our own window from any thread is allowed.
+        unsafe { PostMessageW(self.hwnd(), msg, 0, 0) };
+    }
+
+    /// Balloon notification: only when enabled, and at most one every 15 seconds.
+    pub fn notify(&self, title: &str, text: &str) {
+        if !self.engine.config().notifications {
+            return;
+        }
+        let mut last = self.last_balloon.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < BALLOON_MIN_INTERVAL) {
+            return;
+        }
+        *last = Some(Instant::now());
+        *self.balloon.lock().unwrap_or_else(|e| e.into_inner()) = Some((title.into(), text.into()));
+        self.post(WM_BALLOON);
+    }
+
+    pub fn take_balloon(&self) -> Option<(String, String)> {
+        self.balloon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn watched_count(&self) -> usize {
+        self.watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        let s = self.engine.status(self.queue.stats(), self.watched_count());
+        serde_json::to_value(s).unwrap_or_default()
+    }
+
+    /// (Re)start folder watchers from the current config.
+    pub fn restart_watchers(&self) {
+        let cfg = self.engine.config();
+        let mut w = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        w.stop();
+        *w = watcher::start(&cfg, &self.queue);
+    }
+
+    /// Applies a validated config: engine, queue bound, workers, watchers, start-with-Windows.
+    pub fn apply_config(self: &Arc<Self>, cfg: Config) {
+        self.queue.set_limit(cfg.resources.queue_limit as usize);
+        let want = cfg.resources.workers as usize;
+        let startup_wanted = cfg.startup;
+        self.engine.set_config(cfg);
+        while self.dispatchers.load(Ordering::Relaxed) < want {
+            self.dispatchers.fetch_add(1, Ordering::Relaxed);
+            let (engine, queue) = (self.engine.clone(), self.queue.clone());
+            std::thread::Builder::new()
+                .name("dispatch".into())
+                .spawn(move || engine.dispatch(&queue))
+                .ok();
+        }
+        self.restart_watchers();
+        if startup_wanted != startup::is_enabled()
+            && let Ok(exe) = std::env::current_exe()
+            && let Err(e) = startup::set(startup_wanted, &exe)
+        {
+            log::warn(&format!("start-with-Windows not changed: {e}"));
+        }
+        self.post(WM_RELOADED);
+    }
+
+    pub fn reload_from_disk(self: &Arc<Self>) -> Result<(), String> {
+        let cfg = Config::load(&self.cfg_path)?;
+        self.apply_config(cfg);
+        Ok(())
+    }
+
+    /// Re-scan every watched folder for files created while we were not listening (after sleep).
+    pub fn reconcile_all(&self) {
+        let since = std::time::SystemTime::now() - Duration::from_secs(300);
+        for r in self.engine.config().folders.iter().filter(|r| r.enabled) {
+            self.queue.mark_overflow(&r.path, since);
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.queue.set_paused(paused);
+        if paused {
+            // Running workers finish normally; nothing new starts until resumed.
+            log::info("paused");
+        } else {
+            log::info("resumed");
+        }
+        self.post(WM_STATE);
+    }
+
+    pub fn status_line(&self) -> String {
+        let s = self.engine.status(self.queue.stats(), self.watched_count());
+        let q = &s.queue;
+        match s.state.as_str() {
+            "paused" => format!("Paused ({} waiting)", q.queued),
+            "suspended" => format!("Waiting: {}", s.reason.unwrap_or_default()),
+            "monitoring" => format!("Compressing... ({} waiting)", q.queued),
+            _ => format!("Idle, watching {} folder(s)", s.watched_folders),
+        }
+    }
+
+    /// Runs explicit work (menu actions, IPC batches) on its own thread and reports back.
+    pub fn spawn_manual(self: &Arc<Self>, paths: Vec<PathBuf>, ov: Overrides, show_result: bool) {
+        let app = self.clone();
+        std::thread::spawn(move || {
+            let reports: Vec<Report> = paths
+                .iter()
+                .map(|p| app.engine.run_manual(p, &ov))
+                .collect();
+            if show_result {
+                win::info(std::ptr::null_mut(), &summarize(&reports), "MediaCompact");
+            }
+        });
+    }
+}
+
+/// Hands unused pages back to Windows. Called when the settings window closes and when the queue
+/// runs dry, so the resident size drops back to the idle level after any burst of activity.
+pub fn trim_working_set() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // SAFETY: (-1, -1) asks the system to trim the current process; no pointers involved.
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+}
+
+pub fn summarize(reports: &[Report]) -> String {
+    let n = |s: &str| reports.iter().filter(|r| r.status == s).count();
+    let (orig, out): (u64, u64) =
+        reports
+            .iter()
+            .filter(|r| r.status == "compressed")
+            .fold((0, 0), |a, r| {
+                (
+                    a.0 + r.original_bytes.unwrap_or(0),
+                    a.1 + r.output_bytes.unwrap_or(0),
+                )
+            });
+    let mut text = format!(
+        "{} compressed, {} skipped, {} deferred, {} errors.\n",
+        n("compressed"),
+        n("skipped"),
+        n("deferred"),
+        n("error")
+    );
+    if n("compressed") > 0 {
+        text += &format!(
+            "\n{} -> {} (transfer size; originals are kept)\n",
+            win::human(orig),
+            win::human(out)
+        );
+    }
+    for r in reports.iter().filter(|r| r.status != "compressed").take(6) {
+        let name = Path::new(&r.source)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        text += &format!("\n{name}: {}", r.reason.as_deref().unwrap_or(&r.status));
+    }
+    text
+}
+
+fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
+    let cfg = app.engine.config();
+    if let Origin::Clipboard { seq } = job.origin {
+        if rep.status == "compressed"
+            && cfg.clipboard.mode == config::ClipboardMode::Replace
+            && let Some(out) = &rep.output
+        {
+            match clipboard::replace_image(app, seq, Path::new(out)) {
+                Ok(true) => log::info("clipboard image replaced"),
+                Ok(false) => log::info("clipboard changed meanwhile: not replaced"),
+                Err(e) => log::warn(&format!("clipboard replace failed: {e}")),
+            }
+        }
+        if !cfg.clipboard.save_original {
+            let _ = std::fs::remove_file(&job.path);
+        }
+    }
+    match rep.status.as_str() {
+        "compressed" => {
+            let name = Path::new(&rep.source)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            app.notify(
+                "Image optimized",
+                &format!(
+                    "{name}: {} -> {} ({:.0}% smaller)",
+                    win::human(rep.original_bytes.unwrap_or(0)),
+                    win::human(rep.output_bytes.unwrap_or(0)),
+                    rep.saved_percent.unwrap_or(0.0)
+                ),
+            );
+        }
+        "error" | "deferred" => app.notify(
+            "MediaCompact",
+            rep.reason.as_deref().unwrap_or("a job failed"),
+        ),
+        _ => {}
+    }
+    app.post(WM_STATE);
+    if app.queue.is_idle() {
+        trim_working_set();
+    }
+}
+
+fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
+    let ov = |mode: &Option<String>,
+              format: &Option<String>,
+              effort: &Option<String>,
+              output: &Option<PathBuf>,
+              dry_run: bool| Overrides {
+        mode: mode.as_deref().and_then(config::Mode::parse),
+        format: format.as_deref().and_then(config::Format::parse),
+        effort: effort.as_deref().and_then(config::Effort::parse),
+        out_dir: output.clone(),
+        dry_run,
+    };
+    match req {
+        Req::Status => Resp {
+            status: Some(app.status_json()),
+            ..Resp::ok()
+        },
+        Req::Pause => {
+            app.set_paused(true);
+            Resp {
+                message: Some("paused".into()),
+                ..Resp::ok()
+            }
+        }
+        Req::Resume => {
+            app.set_paused(false);
+            Resp {
+                message: Some("resumed".into()),
+                ..Resp::ok()
+            }
+        }
+        Req::Compress {
+            path,
+            format,
+            mode,
+            effort,
+            output,
+            dry_run,
+        } => {
+            if app.queue.stats().paused {
+                return Resp::err("compression is paused; run `mediacompact resume`");
+            }
+            let r = app
+                .engine
+                .run_manual(&path, &ov(&mode, &format, &effort, &output, dry_run));
+            app.post(WM_STATE);
+            Resp {
+                reports: vec![r],
+                ..Resp::ok()
+            }
+        }
+        Req::Batch {
+            folder,
+            recursive,
+            format,
+            mode,
+            effort,
+            output,
+            dry_run,
+        } => {
+            if app.queue.stats().paused {
+                return Resp::err("compression is paused; run `mediacompact resume`");
+            }
+            let rule = FolderRule {
+                recursive,
+                ..FolderRule::new(folder.display().to_string())
+            };
+            let mut files = Vec::new();
+            crate::engine::scan(&rule, &folder, &mut files);
+            files.sort();
+            let ov = ov(&mode, &format, &effort, &output, dry_run);
+            let reports = files
+                .iter()
+                .map(|f| app.engine.run_manual(f, &ov))
+                .collect();
+            app.post(WM_STATE);
+            Resp {
+                reports,
+                ..Resp::ok()
+            }
+        }
+        Req::CacheClean => Resp::with_clean(&app.engine.maintenance()),
+        Req::Reload => match app.reload_from_disk() {
+            Ok(()) => Resp::ok(),
+            Err(e) => Resp::err(e),
+        },
+        Req::Settings => {
+            app.post(WM_SETTINGS);
+            Resp::ok()
+        }
+        Req::Exit => {
+            app.post(WM_EXIT);
+            Resp {
+                message: Some("exiting".into()),
+                ..Resp::ok()
+            }
+        }
+    }
+}
+
+/// First run: three plain questions, then the config is written. Nothing is monitored before this.
+fn first_run_wizard(cfg_path: &Path) -> Config {
+    let mut cfg = Config::default();
+    let none = std::ptr::null_mut();
+    if std::env::var_os("MEDIACOMPACT_NO_WIZARD").is_some() {
+        return cfg;
+    }
+    win::info(
+        none,
+        "MediaCompact makes smaller, verified copies of your screenshots and images.\n\
+         Originals are never changed or deleted, and nothing leaves your computer.\n\n\
+         A few quick questions follow. You can change everything later in Settings.",
+        "Welcome to MediaCompact",
+    );
+    if let Some(dir) = win::screenshots_folder().filter(|d| d.is_dir())
+        && win::ask(
+            none,
+            &format!("Watch your Screenshots folder?\n\n{}", dir.display()),
+            "MediaCompact setup",
+        )
+    {
+        cfg.folders.push(FolderRule::new(dir.display().to_string()));
+    }
+    cfg.clipboard.enabled = win::ask(
+        none,
+        "Also optimize images you copy to the clipboard?\n\nYour clipboard is left unchanged; the smaller copy is kept in a cache.",
+        "MediaCompact setup",
+    );
+    cfg.startup = win::ask(
+        none,
+        "Start MediaCompact when you sign in to Windows?",
+        "MediaCompact setup",
+    );
+    if let Err(e) = cfg.save(cfg_path) {
+        win::message_box(
+            none,
+            &format!("Could not save settings: {e}"),
+            "MediaCompact",
+            win::MB_ICONWARNING,
+        );
+    }
+    cfg
+}
+
+pub fn run_tray() -> i32 {
+    // Single instance: a second launch just opens the running instance's settings.
+    let name = win::wide("Local\\MediaCompact.SingleInstance");
+    // SAFETY: NUL-terminated name; the handle lives for the whole process.
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if mutex.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let _ = ipc::call(&Req::Settings);
+        if !mutex.is_null() {
+            unsafe { CloseHandle(mutex) };
+        }
+        return 0;
+    }
+
+    let data = config::data_dir();
+    let _ = std::fs::create_dir_all(&data);
+    #[cfg(debug_assertions)]
+    install_crash_trace();
+    let cfg_path = config::default_config_path();
+    let first_run = !cfg_path.exists();
+    let (cfg, invalid) = if first_run {
+        (first_run_wizard(&cfg_path), None)
+    } else {
+        match Config::load(&cfg_path) {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e)),
+        }
+    };
+    if let Some(e) = &invalid {
+        win::message_box(
+            std::ptr::null_mut(),
+            &format!(
+                "Your settings file is not valid, so MediaCompact is running with defaults and your file was not changed.\n\n{e}\n\nFix the file or open Settings (saving makes a backup copy first)."
+            ),
+            "MediaCompact",
+            win::MB_ICONWARNING,
+        );
+    }
+
+    let engine = Engine::new(data, cfg.clone());
+    let queue = Arc::new(Queue::new(cfg.resources.queue_limit as usize));
+    let app = Arc::new(App {
+        engine: engine.clone(),
+        queue: queue.clone(),
+        cfg_path,
+        hwnd: AtomicIsize::new(0),
+        self_seq: AtomicU32::new(0),
+        watchers: Mutex::new(watcher::Watchers::default()),
+        balloon: Mutex::new(None),
+        last_balloon: Mutex::new(None),
+        dispatchers: AtomicUsize::new(0),
+        config_was_invalid: invalid.is_some(),
+    });
+    let _ = APP.set(app.clone());
+
+    let hook_app = app.clone();
+    engine.set_hook(Arc::new(move |job, rep| on_job_done(&hook_app, job, rep)));
+
+    let code = tray::run(&app);
+
+    // Exit: cancel running work, remove half-written files, stop watchers.
+    app.queue.shutdown();
+    app.engine.cancel_all();
+    app.watchers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stop();
+    log::info("exit");
+    code
+}
+
+/// Spawned from the tray after the window exists.
+pub fn start_background(app: &Arc<App>) {
+    let cfg = app.engine.config();
+    app.apply_config((*cfg).clone());
+    let maint = app.engine.clone();
+    std::thread::spawn(move || {
+        maint.maintenance();
+    });
+    let ipc_app = app.clone();
+    std::thread::Builder::new()
+        .name("ipc".into())
+        .spawn(move || {
+            let handler_app = ipc_app.clone();
+            if let Err(e) = ipc::serve(Arc::new(move |req| handle_ipc(&handler_app, req))) {
+                log::warn(&format!("IPC stopped: {e}"));
+            }
+        })
+        .ok();
+    log::info("started");
+}
+
+/// Debug builds only: write a backtrace next to the data folder if the process hits an access
+/// violation, to make native crashes diagnosable during development.
+#[cfg(debug_assertions)]
+pub fn install_crash_trace() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_POINTERS,
+    };
+    unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the OS passes a valid EXCEPTION_POINTERS.
+        let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
+        if code as u32 == 0xC000_0005 {
+            let bt = std::backtrace::Backtrace::force_capture();
+            let _ = std::fs::write(config::data_dir().join("crash.txt"), format!("{bt}"));
+        }
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+    // SAFETY: registering a process-wide handler once.
+    unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
+}

@@ -1,0 +1,13 @@
+# Rust / Cargo build output
+/target/
+/installer/target/
+
+# Distribution artifacts (attach to GitHub Releases instead)
+/releases/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.pdb

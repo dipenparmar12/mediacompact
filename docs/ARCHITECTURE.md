@@ -1,0 +1,142 @@
+# Architecture and security review
+
+MediaCompact is two small programs built from one Rust library: `mediacompact-tray.exe` (a Windows
+GUI-subsystem program with no console) and `mediacompact.exe` (the command-line tool). Either can
+also act as the compression worker when started with the hidden `__worker` argument. A third
+program, `installer/`, is the per-user setup.
+
+## Module map
+
+```
+src/
+  config.rs            settings, validation, folder rules, templates, fingerprint   (portable)
+  compression/         pipeline and codecs; no filesystem, no UI                     (portable)
+    mod.rs             sniff, plan candidates, verify, choose the smallest
+    png.rs             chunk scan, oxipng
+    jpeg.rs            libjpeg coefficient transcode (FFI), metadata comparison
+    webp.rs            RIFF inspection, libwebp lossless encode
+    verifier.rs        bounded decode, pixel fingerprints
+  job.rs               one file in, one Report out: read-only access, identity checks, naming, publish
+  storage/             output naming + atomic publish, index (dedup/history/stats), cache, log
+  queue.rs             bounded descriptor queue: coalescing, debounce, overflow flags, pause
+  resources.rs         governor: pure decide() over a snapshot, Win32 probes
+  engine.rs            per-job flow: filters, dedup, governor, readiness, worker, recording
+  worker.rs            isolated worker process + Job Object limits, timeout, cancellation
+  ipc.rs               named pipe, current-user DACL, typed requests
+  app/                 tray, hidden window, watcher, clipboard, settings, startup, icon
+  cli.rs               commands, routing to a running instance
+  bin/mediacompact-tray.rs   main.rs (CLI)
+```
+
+`config`, `compression`, `job` and `storage` contain no Windows UI or event code, as required. They
+do use Windows-specific file attribute checks, so the whole crate is Windows-only.
+
+## One job, end to end
+
+```
+ folder event ─┐                                   ┌─ governor: RAM / CPU / disk / battery
+ clipboard ────┼─> bounded queue ─> dispatcher ───>│─ filters: rule, extension, excluded dir, output dir
+ CLI / menu ───┘   (coalesce,        (engine)      │─ dedup: identity key, then content hash
+                    debounce)                      │─ readiness: openable, size+mtime stable
+                                                   └─> worker process (Job Object, timeout)
+                                                          read-only read -> decode -> candidates
+                                                          -> independent decode of each candidate
+                                                          -> compare pixels/metadata -> publish
+                              history index <──────────── report (hashes, sizes, reason)
+```
+
+1. Events are tiny (`path`, origin, deadline). The queue holds at most 32; duplicates merge and
+   push their deadline out (debounce, 1 s). When full, new paths are dropped and counted and the
+   folder is flagged; once the queue is idle a bounded rescan (recent files, at most one queue's
+   worth per pass) picks them up. A compact set of hashes of what was already handled keeps a
+   rescan from repeating work even after the history index evicted old entries.
+2. The engine checks the file against the folder rule, then the dedup index. The key is
+   *identity* (path + size + mtime) plus a *settings fingerprint* (effort, mode, format, limits,
+   naming). Only if that misses is the content hashed (streaming BLAKE3); the hash catches the same
+   bytes under another name, and the app's own outputs across restarts.
+3. The governor runs at the job boundary (never on a timer). CPU is sampled over a short window
+   only when a job is about to run.
+4. A worker process is started at below-normal priority, placed in a Job Object (process memory
+   limit = configured budget + 48 MB, optional hard CPU cap, kill-on-close), and given the request on
+   stdin. The host waits on the process handle (no polling) up to the timeout + 5 s, then
+   terminates the whole job. Exiting the app cancels running workers and deletes their temp files (named with the
+   worker's pid, so only that worker's files are touched). Pausing lets a running job finish and
+   starts nothing new.
+5. In the worker, `job::process_file` reads the file read-only (bounded), re-checks identity,
+   runs `compression::compress`, re-checks identity, and publishes.
+
+## Verification (what "lossless" means here)
+
+The source is decoded once and reduced to a fingerprint: width, height, colour type and bit depth,
+and a BLAKE3 hash of every pixel byte. Each candidate is then decoded by an independent
+decoder path and must produce the same fingerprint:
+
+| Output | Decoder used to verify | Extra checks (strict mode) |
+|---|---|---|
+| PNG | `image`/`png` crate | every ancillary chunk type of the source (iCCP, eXIf, text, ...) is present |
+| WebP | `image-webp` crate (not libwebp, which wrote it) | libwebp `exact` mode keeps RGB under transparent pixels; the check would fail otherwise |
+| JPEG | `zune-jpeg` via `image` | identical DCT coefficients imply identical output; APPn/COM segments compared byte for byte, in order |
+
+Pixel-lossless mode compares after normalizing both sides to RGBA16. AI-optimized mode verifies that
+the output decodes to exactly the resized pixels. Candidates are tried in a bounded order (Eco: one
+format; Balanced and Maximum: PNG then WebP) and the smallest *verified* one that satisfies the
+savings thresholds wins.
+
+Honest limits: BMP verification compares against the `image` crate's own BMP decode; a decoder bug
+shared by source and check would not be caught. WebP is skipped when it could drop information
+(16-bit, grayscale, PNG ancillary chunks in strict mode).
+
+## Resource design
+
+| Concern | Mechanism |
+|---|---|
+| Idle CPU | Everything blocks: `GetMessageW`, `ReadDirectoryChangesW`, `ConnectNamedPipe`, `WaitForSingleObject`, condition variables. No timers. |
+| Idle memory | Small process, no thumbnails, codecs only touched in the worker, settings window created/destroyed on demand. |
+| Per-job memory | Header read first; estimate = 3 x decoded size + 2 x encoded size must fit the budget, else *deferred*. Job Object enforces the limit. |
+| Queue | Fixed bound, descriptors only. |
+| Disk | Temp file + verified publish; candidate headroom (2 x input) added to the 500 MB floor; permanent output budget; cache budget; bounded history/log. |
+| Priority | Worker at below-normal priority; optional hard CPU cap. |
+
+## Security review
+
+Scope: the shipped programs, with attention to untrusted images, the clipboard, IPC, file-system
+handling and the build. Reviewed by reading the code and by the tests listed in
+[TEST_REPORT.md](TEST_REPORT.md). This is a self-review, not an external audit.
+
+| Area | Finding |
+|---|---|
+| Network | None. No networking crates in the dependency tree (61 crates, checked with `cargo tree`), no socket/HTTP API calls in the source, no listener. The only IPC is the local named pipe. No update check. |
+| Privileges | Runs as the user, `asInvoker`; installer writes only HKCU and `%LOCALAPPDATA%`. |
+| IPC | Pipe name includes the user's SID; created with `D:P(A;;GA;;;<user SID>)` (verified by test: exactly one ACE, no Everyone/Users/Administrators/SYSTEM); `PIPE_REJECT_REMOTE_CLIENTS`; first instance created with `FILE_FLAG_FIRST_PIPE_INSTANCE` so a pre-created squatter is detected; 8 instances max; messages capped at 1 MB; closed set of typed commands (`status pause resume compress batch cache_clean reload settings exit`); no command executes anything or accepts a shell string. |
+| Untrusted images | Magic bytes sniffed; header parsed before pixel allocation (dimensions, megapixel limit, memory estimate, decoder allocation limit); decoding happens in the worker under a Job Object memory limit and a timeout; decoder panics are caught; JPEG goes through C code (mozjpeg) whose fatal errors unwind into `catch_unwind` and, worst case, kill only the worker. Corrupt, truncated and bomb-sized inputs are covered by tests. |
+| Clipboard | Only `IsClipboardFormatAvailable` is called for non-image data; text is never opened or stored (tested with a password-like string). Image data is copied with `ReadProcessMemory` on the own process so a block that is shorter than advertised produces an error, not a crash (found and fixed during testing). Data is size-capped before copying. Our own writes are recognized by sequence number. |
+| File system | Sources are opened read-only; symlinks, junctions and other reparse points are skipped (watcher, scan, direct requests); output names are sanitized (reserved device names, separators, length); publication never overwrites (hard link, numbered names); cleanup deletes only files with this app's prefix/suffix, and retention deletes only unmodified files whose hash matches what was written; a file inside a rule's output folder is never processed. |
+| Cache and data folders | Not given an explicit ACL. They inherit the permissions of `%LOCALAPPDATA%` (your account, SYSTEM and Administrators), and in portable mode those of the folder they are in, so keep a portable copy in a private folder. Only the IPC pipe is restricted explicitly. |
+| Config | `deny_unknown_fields`; every number range-checked; templates and suffixes validated; invalid files are reported and never overwritten (a backup is made before Settings saves over one). A UTF-8 byte-order mark is accepted. Only `schema_version` 1 exists, so there is no migration code yet; a file with another version is refused with a clear message instead of being guessed at. |
+| Logging | Messages contain paths and sizes only, never pixels or clipboard text; `doctor` redacts profile paths unless asked. |
+| Debug hooks | Fault-injection and worker-path overrides exist only in debug builds (`cfg(debug_assertions)`) and are absent from release binaries. |
+| Supply chain | `Cargo.lock` is committed and every build uses `--locked`; `cargo audit` reported no advisories for the 68 locked packages, test-only ones included (1,659 advisories loaded, run on 2026-12-18); all licenses are permissive (see THIRD_PARTY_LICENSES.md); C code from mozjpeg, libwebp, libdeflate and BLAKE3 is compiled from the crates' vendored sources. |
+| Build | Release profile: `opt-level = "s"`, LTO, one codegen unit, stripped. Binaries are **not code-signed**. |
+
+Known residual risks: unsafe FFI to libjpeg (mitigated by process isolation); a hard link
+fallback on file systems without hard links is a plain exclusive create (not atomic, still never
+overwrites); no mitigation exists for another program with the same user's privileges, which can
+already do everything MediaCompact can.
+
+## Data and storage accounting
+
+All state is under `%LOCALAPPDATA%\MediaCompact` (or `data\` beside the exe in portable mode):
+`config.json`, `index.json` (history, dedup keys, statistics), `cache\` (clipboard copies, prefix
+`clip-`), `logs\`. The Statistics window and `mediacompact status` report separately: bytes of
+originals compressed, bytes of optimized copies, transfer size saved (original minus copy; **not**
+reclaimed disk), extra disk used by permanent copies against its budget, and cache use.
+
+## Decisions worth knowing
+
+- **Two executables**: a console program for the CLI (so exit codes and output work in a shell) and
+  a GUI-subsystem program for the tray (no console window flashing at sign-in).
+- **Worker per job** rather than a long-lived worker: process start costs a few milliseconds and
+  gives a clean memory limit, timeout and crash boundary for every image.
+- **Index is derived state**: written without `fsync` and moved aside if corrupt. Config is written
+  with `fsync`.
+- **No `notify` crate**: `ReadDirectoryChangesW` is about 100 lines and avoids a dependency.

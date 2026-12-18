@@ -1,0 +1,167 @@
+﻿[
+    {
+        "file":  "text-1080p.png",
+        "status":  "compressed",
+        "format":  "png",
+        "in":  160184,
+        "out":  126724,
+        "ms":  368,
+        "peak_ws_mb":  22.8,
+        "baseline_ws_mb":  4.6,
+        "effort":  "eco"
+    },
+    {
+        "file":  "ui-1080p.png",
+        "status":  "compressed",
+        "format":  "png",
+        "in":  32776,
+        "out":  16712,
+        "ms":  209,
+        "peak_ws_mb":  20.5,
+        "baseline_ws_mb":  4.0,
+        "effort":  "eco"
+    },
+    {
+        "file":  "photo-1080p.png",
+        "status":  "compressed",
+        "format":  "png",
+        "in":  5597255,
+        "out":  3354368,
+        "ms":  575,
+        "peak_ws_mb":  36.3,
+        "baseline_ws_mb":  9.3,
+        "effort":  "eco"
+    },
+    {
+        "file":  "photo-1080p.jpg",
+        "status":  "compressed",
+        "format":  "jpg",
+        "in":  272550,
+        "out":  246447,
+        "ms":  34,
+        "peak_ws_mb":  11.5,
+        "baseline_ws_mb":  4.3,
+        "effort":  "eco"
+    },
+    {
+        "file":  "photo-4k.png",
+        "status":  "compressed",
+        "format":  "png",
+        "in":  22371546,
+        "out":  13340822,
+        "ms":  2295,
+        "peak_ws_mb":  115.7,
+        "baseline_ws_mb":  25.3,
+        "effort":  "eco"
+    },
+    {
+        "file":  "flat-4k.png",
+        "status":  "skipped",
+        "format":  "-",
+        "in":  29421,
+        "out":  0,
+        "ms":  682,
+        "peak_ws_mb":  56.5,
+        "baseline_ws_mb":  4.0,
+        "effort":  "eco"
+    },
+    {
+        "file":  "text-1080p.png",
+        "status":  "compressed",
+        "format":  "png",
+        "in":  160184,
+        "out":  119826,
+        "ms":  1014,
+        "peak_ws_mb":  22.5,
+        "baseline_ws_mb":  4.1,
+        "effort":  "balanced"
+    },
+    {
+        "file":  "ui-1080p.png",
+        "status":  "compressed",
+        "format":  "png",
+        "in":  32776,
+        "out":  14875,
+        "ms":  738,
+        "peak_ws_mb":  21.2,
+        "baseline_ws_mb":  4.0,
+        "effort":  "balanced"
+    },
+    {
+        "file":  "photo-1080p.png",
+        "status":  "compressed",
+        "format":  "png",
+        "in":  5597255,
+        "out":  3354357,
+        "ms":  1878,
+        "peak_ws_mb":  36.2,
+        "baseline_ws_mb":  9.3,
+        "effort":  "balanced"
+    },
+    {
+        "file":  "photo-1080p.jpg",
+        "status":  "compressed",
+        "format":  "jpg",
+        "in":  272550,
+        "out":  242079,
+        "ms":  94,
+        "peak_ws_mb":  17.4,
+        "baseline_ws_mb":  4.2,
+        "effort":  "balanced"
+    },
+    {
+        "file":  "photo-4k.png",
+        "status":  "compressed",
+        "format":  "png",
+        "in":  22371546,
+        "out":  13340806,
+        "ms":  7405,
+        "peak_ws_mb":  115.7,
+        "baseline_ws_mb":  25.3,
+        "effort":  "balanced"
+    },
+    {
+        "file":  "flat-4k.png",
+        "status":  "skipped",
+        "format":  "-",
+        "in":  29421,
+        "out":  0,
+        "ms":  2310,
+        "peak_ws_mb":  56.9,
+        "baseline_ws_mb":  4.0,
+        "effort":  "balanced"
+    },
+    {
+        "file":  "already-optimized-text-1080p.png",
+        "status":  "skipped",
+        "format":  "-",
+        "in":  119826,
+        "out":  0,
+        "ms":  1101,
+        "peak_ws_mb":  22.5,
+        "baseline_ws_mb":  4.1,
+        "effort":  "balanced"
+    },
+    {
+        "file":  "already-optimized-ui-1080p.png",
+        "status":  "skipped",
+        "format":  "-",
+        "in":  14875,
+        "out":  0,
+        "ms":  663,
+        "peak_ws_mb":  21.2,
+        "baseline_ws_mb":  4.0,
+        "effort":  "balanced"
+    },
+    {
+        "file":  "already-optimized-photo-1080p.jpg",
+        "status":  "skipped",
+        "format":  "-",
+        "in":  242079,
+        "out":  0,
+        "ms":  94,
+        "peak_ws_mb":  17.0,
+        "baseline_ws_mb":  4.2,
+        "effort":  "balanced"
+    }
+]

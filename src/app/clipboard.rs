@@ -1,0 +1,415 @@
+//! Clipboard integration. Updates arrive through `AddClipboardFormatListener` (no polling).
+//! Only image formats are ever opened; text and other data are ignored without reading them.
+//! Bounded retries handle a clipboard locked by another program.
+
+use super::{App, win};
+use crate::queue::{Job, Origin};
+use crate::storage::{index, log};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+const CF_DIB: u32 = 8;
+const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
+const CF_UNICODETEXT: u32 = 13;
+/// Pauses between attempts to open a busy clipboard: 5 tries, about 150 ms in total.
+const OPEN_BACKOFF_MS: [u64; 5] = [10, 20, 40, 80, 0];
+
+fn png_format() -> u32 {
+    let name = win::wide("PNG");
+    // SAFETY: NUL-terminated name.
+    unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+}
+
+/// RAII clipboard handle.
+struct Open;
+
+impl Open {
+    fn acquire(owner: HWND) -> Option<Self> {
+        for pause in OPEN_BACKOFF_MS {
+            // SAFETY: plain Win32 call; closed in Drop on success.
+            if unsafe { OpenClipboard(owner) } != 0 {
+                return Some(Open);
+            }
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+        None
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // SAFETY: only constructed when OpenClipboard succeeded.
+        unsafe { CloseClipboard() };
+    }
+}
+
+enum Image {
+    Png(Vec<u8>),
+    /// A complete .bmp file rebuilt from a clipboard DIB.
+    Bmp(Vec<u8>),
+}
+
+/// Copies a global memory block out of the clipboard, refusing blocks over `max`.
+///
+/// The copy goes through `ReadProcessMemory` on our own process: if the memory turns out to be
+/// shorter than `GlobalSize` claims, or is unmapped while we read (the owning program exited),
+/// the call fails cleanly instead of raising an access violation.
+fn read_global(h: HANDLE, max: usize, unreadable: &mut bool) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if h.is_null() {
+        return None;
+    }
+    // SAFETY: the handle comes from GetClipboardData and stays valid while the clipboard is open;
+    // the destination buffer is exactly `size` bytes.
+    unsafe {
+        let size = GlobalSize(h);
+        if size == 0 || size > max {
+            return None;
+        }
+        let p = GlobalLock(h);
+        if p.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        let mut read = 0usize;
+        let ok = ReadProcessMemory(
+            GetCurrentProcess(),
+            p,
+            buf.as_mut_ptr().cast(),
+            size,
+            &mut read,
+        );
+        GlobalUnlock(h);
+        if ok == 0 || read != size {
+            *unreadable = true; // the owner may still be producing the data: the caller retries
+            return None;
+        }
+        Some(buf)
+    }
+}
+
+/// Prepends the 14-byte BMP file header to a clipboard DIB.
+fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(dib[o..o + 4].try_into().unwrap());
+    let header = u32_at(0) as usize;
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32_at(16);
+    let clr_used = u32_at(32) as usize;
+    let table = if bit_count <= 8 {
+        (if clr_used == 0 {
+            1usize << bit_count
+        } else {
+            clr_used
+        }) * 4
+    } else {
+        clr_used * 4
+    };
+    // BITMAPINFOHEADER stores channel masks after the header; V4/V5 headers contain them.
+    let masks = match (header, compression) {
+        (40, 3) => 12,
+        (40, 6) => 16,
+        _ => 0,
+    };
+    let offset = 14 + header + masks + table;
+    let mut out = Vec::with_capacity(14 + dib.len());
+    out.extend(b"BM");
+    out.extend(((14 + dib.len()) as u32).to_le_bytes());
+    out.extend([0u8; 4]);
+    out.extend((offset as u32).to_le_bytes());
+    out.extend(dib);
+    Some(out)
+}
+
+/// What is on the clipboard that we care about, without opening it.
+fn has_image_formats() -> bool {
+    // SAFETY: availability checks need no open clipboard.
+    unsafe {
+        IsClipboardFormatAvailable(png_format()) != 0
+            || IsClipboardFormatAvailable(CF_DIBV5) != 0
+            || IsClipboardFormatAvailable(CF_DIB) != 0
+    }
+}
+
+fn has_files() -> bool {
+    // SAFETY: availability check only.
+    unsafe { IsClipboardFormatAvailable(CF_HDROP) != 0 }
+}
+
+/// Called on `WM_CLIPBOARDUPDATE`. Cheap checks happen here; reading runs on a short thread.
+pub fn on_update(app: &Arc<App>) {
+    // SAFETY: plain query.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq == app.self_seq.load(std::sync::atomic::Ordering::Relaxed) {
+        return; // our own write
+    }
+    let cfg = app.engine.config();
+    if !cfg.clipboard.enabled || app.queue.stats().paused {
+        return;
+    }
+    if !has_image_formats() && !has_files() {
+        return; // text, URLs and everything else are ignored and never read
+    }
+    let app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("clipboard".into())
+        .spawn(move || capture(&app, seq));
+}
+
+/// Pauses before re-reading a clipboard block that was not fully readable yet (bounded).
+const READ_RETRY_MS: [u64; 4] = [50, 150, 400, 1000];
+
+/// What one pass over the open clipboard found.
+enum Grab {
+    Picture(Image),
+    Files(Vec<PathBuf>),
+    /// Image data is advertised but not (fully) readable yet.
+    NotReady,
+    Nothing,
+}
+
+fn grab(hwnd: HWND, seq: u32, image: bool, max: usize) -> Option<Grab> {
+    let _open = Open::acquire(hwnd)?;
+    // SAFETY: plain query. If another program changed the clipboard, abandon this capture.
+    if unsafe { GetClipboardSequenceNumber() } != seq {
+        return Some(Grab::Nothing);
+    }
+    let mut unreadable = false;
+    if image {
+        // SAFETY: clipboard is open; formats are checked for availability before each read.
+        unsafe {
+            if IsClipboardFormatAvailable(png_format()) != 0
+                && let Some(b) = read_global(GetClipboardData(png_format()), max, &mut unreadable)
+            {
+                return Some(Grab::Picture(Image::Png(b)));
+            }
+            for fmt in [CF_DIBV5, CF_DIB] {
+                if IsClipboardFormatAvailable(fmt) != 0
+                    && let Some(b) = read_global(GetClipboardData(fmt), max, &mut unreadable)
+                        .and_then(|d| dib_to_bmp(&d))
+                {
+                    return Some(Grab::Picture(Image::Bmp(b)));
+                }
+            }
+        }
+    }
+    if unreadable {
+        return Some(Grab::NotReady);
+    }
+    if has_files() {
+        return Some(Grab::Files(read_file_list()));
+    }
+    Some(Grab::Nothing)
+}
+
+fn capture(app: &Arc<App>, seq: u32) {
+    let cfg = app.engine.config();
+    let max = cfg.eligibility.max_input_mb as usize * 1024 * 1024;
+    let hwnd = app.hwnd() as HWND;
+    let mut result = Grab::Nothing;
+    for pause in std::iter::once(0).chain(READ_RETRY_MS) {
+        std::thread::sleep(Duration::from_millis(pause));
+        // The clipboard is closed again before any heavy work happens.
+        match grab(hwnd, seq, true, max) {
+            None => {
+                log::warn("clipboard busy: gave up after bounded retries");
+                return;
+            }
+            Some(Grab::NotReady) => result = Grab::NotReady,
+            Some(g) => {
+                result = g;
+                break;
+            }
+        }
+    }
+    let (picture, files) = match result {
+        Grab::Picture(p) => (Some(p), Vec::new()),
+        Grab::Files(f) => (None, f),
+        Grab::NotReady => {
+            log::warn("clipboard image never became readable; skipped");
+            return;
+        }
+        Grab::Nothing => return,
+    };
+
+    let cache = app.engine.cache_dir();
+    if let Some(img) = picture {
+        let (ext, bytes) = match &img {
+            Image::Png(b) => ("png", b),
+            Image::Bmp(b) => ("bmp", b),
+        };
+        let name = format!(
+            "{}{seq}-{}.{ext}",
+            crate::storage::cache::CACHE_PREFIX,
+            &index::hash_bytes(bytes)[..8]
+        );
+        let path = cache.join(name);
+        if std::fs::create_dir_all(&cache).is_ok() && std::fs::write(&path, bytes).is_ok() {
+            app.engine.maintenance_light();
+            app.queue
+                .push(Job::new(path, Origin::Clipboard { seq }, Duration::ZERO));
+        }
+    }
+    for f in files.into_iter().take(32) {
+        if crate::cli::has_supported_extension(&f) {
+            app.queue
+                .push(Job::new(f, Origin::Manual, Duration::from_millis(200)));
+        }
+    }
+}
+
+fn read_file_list() -> Vec<PathBuf> {
+    // SAFETY: clipboard is open (caller); DragQueryFileW is bounded by the buffer length.
+    unsafe {
+        let h = GetClipboardData(CF_HDROP);
+        if h.is_null() {
+            return Vec::new();
+        }
+        let drop = h as HDROP;
+        let n = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+        (0..n.min(64))
+            .filter_map(|i| {
+                let mut buf = vec![0u16; 1024];
+                let len = DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) as usize;
+                (len > 0 && len < buf.len())
+                    .then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+            })
+            .collect()
+    }
+}
+
+fn alloc_global(bytes: &[u8]) -> Option<HANDLE> {
+    // SAFETY: allocate, lock, copy, unlock; ownership passes to the clipboard on SetClipboardData.
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+        if h.is_null() {
+            return None;
+        }
+        let p = GlobalLock(h);
+        if p.is_null() {
+            GlobalFree(h);
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+        GlobalUnlock(h);
+        Some(h)
+    }
+}
+
+/// DROPFILES block (wide characters) for one file.
+fn drop_files(path: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(20u32.to_le_bytes()); // pFiles: offset of the file list
+    out.extend([0u8; 8]); // pt
+    out.extend(0u32.to_le_bytes()); // fNC
+    out.extend(1u32.to_le_bytes()); // fWide
+    for c in win::wide(path) {
+        out.extend(c.to_le_bytes());
+    }
+    out.extend(0u16.to_le_bytes()); // list terminator
+    out
+}
+
+fn set(format: u32, bytes: &[u8]) -> bool {
+    match alloc_global(bytes) {
+        // SAFETY: on success the clipboard owns the memory; on failure we free it.
+        Some(h) => unsafe {
+            if SetClipboardData(format, h).is_null() {
+                GlobalFree(h);
+                false
+            } else {
+                true
+            }
+        },
+        None => false,
+    }
+}
+
+/// Puts a file on the clipboard as a file drop (works for every attachment dialog) and, for PNG,
+/// also as image data. Records the new sequence number so the update is not re-processed.
+pub fn put_file(app: &App, file: &Path) -> Result<(), String> {
+    let png = (file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png")))
+    .then(|| std::fs::read(file).ok())
+    .flatten();
+    let _open = Open::acquire(app.hwnd() as HWND).ok_or("clipboard is busy")?;
+    // SAFETY: clipboard is open for the duration of this function.
+    unsafe { EmptyClipboard() };
+    let mut ok = set(CF_HDROP, &drop_files(file));
+    if let Some(bytes) = png {
+        ok &= set(png_format(), &bytes);
+    }
+    // SAFETY: plain query.
+    app.self_seq.store(
+        unsafe { GetClipboardSequenceNumber() },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err("could not set clipboard data".into())
+    }
+}
+
+pub fn put_text(app: &App, text: &str) -> Result<(), String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for c in text.encode_utf16().chain(Some(0)) {
+        bytes.extend(c.to_le_bytes());
+    }
+    let _open = Open::acquire(app.hwnd() as HWND).ok_or("clipboard is busy")?;
+    // SAFETY: clipboard is open.
+    unsafe { EmptyClipboard() };
+    let ok = set(CF_UNICODETEXT, &bytes);
+    // SAFETY: plain query.
+    app.self_seq.store(
+        unsafe { GetClipboardSequenceNumber() },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err("could not set clipboard data".into())
+    }
+}
+
+/// Replace mode: swap the clipboard image for the verified compressed PNG, but only if the
+/// clipboard still holds exactly what was captured (same sequence number). Never overwrites
+/// anything the user copied in the meantime.
+pub fn replace_image(app: &App, expected_seq: u32, png: &Path) -> Result<bool, String> {
+    let bytes = std::fs::read(png).map_err(|e| e.to_string())?;
+    let _open = Open::acquire(app.hwnd() as HWND).ok_or("clipboard is busy")?;
+    // SAFETY: clipboard is open; while it is held nobody else can change it.
+    unsafe {
+        if GetClipboardSequenceNumber() != expected_seq {
+            return Ok(false);
+        }
+        EmptyClipboard();
+    }
+    let ok = set(png_format(), &bytes);
+    // SAFETY: plain query.
+    app.self_seq.store(
+        unsafe { GetClipboardSequenceNumber() },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if ok {
+        Ok(true)
+    } else {
+        Err("could not set clipboard data".into())
+    }
+}
