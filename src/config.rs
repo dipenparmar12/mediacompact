@@ -346,6 +346,8 @@ pub enum ClipboardMode {
 pub struct Clipboard {
     pub enabled: bool,
     pub mode: ClipboardMode,
+    /// Publish successful clipboard optimizations as a file and PNG data.
+    pub paste_as_file: bool,
     pub save_original: bool,
     pub cache_mb: u32,
     pub retention_hours: u32,
@@ -585,6 +587,7 @@ impl Default for Clipboard {
         Self {
             enabled: true,
             mode: ClipboardMode::Preserve,
+            paste_as_file: false,
             save_original: false,
             cache_mb: 50,
             retention_hours: 24,

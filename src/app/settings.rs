@@ -49,6 +49,7 @@ const ID_STARTUP: i32 = 111;
 const ID_CLIP_ON: i32 = 112;
 const ID_SAVE_ORIG: i32 = 113;
 const ID_NOTIFY: i32 = 114;
+const ID_CLIP_PASTE_FILE: i32 = 115;
 const ID_WORKERS: i32 = 121;
 const ID_QUEUE: i32 = 122;
 const ID_MEMORY: i32 = 123;
@@ -397,6 +398,14 @@ fn build(hwnd: HWND, app: &Arc<App>) {
     b.check(
         L + 20,
         W - 20,
+        "Automatically put smaller pictures on the clipboard as files (Ctrl+V)",
+        ID_CLIP_PASTE_FILE,
+        cfg.clipboard.paste_as_file,
+    );
+    b.y += 28;
+    b.check(
+        L + 20,
+        W - 20,
         "Keep the original of a copied picture for a while",
         ID_SAVE_ORIG,
         cfg.clipboard.save_original,
@@ -689,6 +698,7 @@ fn read(hwnd: HWND, current: &Config) -> Result<Config, String> {
     c.format = FORMATS[selected(hwnd, ID_FORMAT).min(FORMATS.len() - 1)].1;
     c.clipboard.mode = CLIP_MODES[selected(hwnd, ID_CLIP_MODE).min(CLIP_MODES.len() - 1)].1;
     c.clipboard.enabled = checked(hwnd, ID_CLIP_ON);
+    c.clipboard.paste_as_file = checked(hwnd, ID_CLIP_PASTE_FILE);
     c.clipboard.save_original = checked(hwnd, ID_SAVE_ORIG);
     c.notifications = checked(hwnd, ID_NOTIFY);
     c.startup = checked(hwnd, ID_STARTUP);
@@ -723,7 +733,8 @@ fn save(hwnd: HWND) -> bool {
         }
     };
     if new.clipboard.mode == ClipboardMode::Replace
-        && current.clipboard.mode != ClipboardMode::Replace
+        && !new.clipboard.paste_as_file
+        && (current.clipboard.mode != ClipboardMode::Replace || current.clipboard.paste_as_file)
         && !win::ask(
             hwnd,
             "Replace mode swaps the image on your clipboard for the compressed PNG, only if you have not copied anything else meanwhile.\n\nSome older programs cannot paste PNG-only clipboard images. Turn Replace on?",

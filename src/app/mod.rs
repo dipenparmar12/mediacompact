@@ -43,6 +43,8 @@ pub struct App {
     hwnd: AtomicIsize,
     /// Clipboard sequence number of our own last write; updates with this number are ignored.
     pub self_seq: AtomicU32,
+    /// Holds an automatically published file open until the clipboard changes.
+    pasted_file: Mutex<Option<(u32, std::fs::File)>>,
     watchers: Mutex<watcher::Watchers>,
     balloon: Mutex<Option<(String, String)>>,
     last_balloon: Mutex<Option<Instant>>,
@@ -240,10 +242,11 @@ fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
     let cfg = app.engine.config();
     if let Origin::Clipboard { seq } = job.origin {
         if rep.status == "compressed"
-            && cfg.clipboard.mode == config::ClipboardMode::Replace
+            && cfg.clipboard.enabled
+            && (cfg.clipboard.paste_as_file || cfg.clipboard.mode == config::ClipboardMode::Replace)
             && let Some(out) = &rep.output
         {
-            match clipboard::replace_image(app, seq, Path::new(out)) {
+            match clipboard::replace_image(app, seq, Path::new(out), cfg.clipboard.paste_as_file) {
                 Ok(true) => log::info("clipboard image replaced"),
                 Ok(false) => log::info("clipboard changed meanwhile: not replaced"),
                 Err(e) => log::warn(&format!("clipboard replace failed: {e}")),
@@ -483,6 +486,7 @@ pub fn run_tray() -> i32 {
         cfg_path,
         hwnd: AtomicIsize::new(0),
         self_seq: AtomicU32::new(0),
+        pasted_file: Mutex::new(None),
         watchers: Mutex::new(watcher::Watchers::default()),
         balloon: Mutex::new(None),
         last_balloon: Mutex::new(None),

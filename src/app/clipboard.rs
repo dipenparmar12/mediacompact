@@ -5,10 +5,14 @@
 use super::{App, win};
 use crate::queue::{Job, Origin};
 use crate::storage::{index, log};
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -16,7 +20,8 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows_sys::Win32::System::Ole::DROPEFFECT_COPY;
+use windows_sys::Win32::UI::Shell::{CFSTR_PREFERREDDROPEFFECT, DragQueryFileW, HDROP};
 
 const CF_DIB: u32 = 8;
 const CF_HDROP: u32 = 15;
@@ -152,8 +157,18 @@ fn has_files() -> bool {
 
 /// Called on `WM_CLIPBOARDUPDATE`. Cheap checks happen here; reading runs on a short thread.
 pub fn on_update(app: &Arc<App>) {
-    // SAFETY: plain query.
-    let seq = unsafe { GetClipboardSequenceNumber() };
+    let seq = {
+        let mut pasted_file = app.pasted_file.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: plain query.
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if pasted_file
+            .as_ref()
+            .is_some_and(|(written, _)| *written != seq)
+        {
+            *pasted_file = None;
+        }
+        seq
+    };
     if seq == app.self_seq.load(std::sync::atomic::Ordering::Relaxed) {
         return; // our own write
     }
@@ -348,20 +363,41 @@ pub fn put_file(app: &App, file: &Path) -> Result<(), String> {
         .is_some_and(|e| e.eq_ignore_ascii_case("png")))
     .then(|| std::fs::read(file).ok())
     .flatten();
+    write_image(app, None, Some(file), png.as_deref(), None).map(|_| ())
+}
+
+fn write_image(
+    app: &App,
+    expected_seq: Option<u32>,
+    file: Option<&Path>,
+    png: Option<&[u8]>,
+    keep_open: Option<File>,
+) -> Result<bool, String> {
     let _open = Open::acquire(app.hwnd() as HWND).ok_or("clipboard is busy")?;
-    // SAFETY: clipboard is open for the duration of this function.
-    unsafe { EmptyClipboard() };
-    let mut ok = set(CF_HDROP, &drop_files(file));
-    if let Some(bytes) = png {
-        ok &= set(png_format(), &bytes);
+    let mut pasted_file = app.pasted_file.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the open clipboard cannot be changed by another program.
+    unsafe {
+        if expected_seq.is_some_and(|seq| GetClipboardSequenceNumber() != seq) {
+            return Ok(false);
+        }
+        if EmptyClipboard() == 0 {
+            return Err("could not empty the clipboard".into());
+        }
     }
+    let file_ok = file.is_none_or(|path| set(CF_HDROP, &drop_files(path)));
+    let effect_ok = file.is_none() || {
+        // SAFETY: the Windows SDK constant is a NUL-terminated format name.
+        let format = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
+        format != 0 && set(format, &DROPEFFECT_COPY.to_le_bytes())
+    };
+    let png_ok = png.is_none_or(|bytes| set(png_format(), bytes));
     // SAFETY: plain query.
-    app.self_seq.store(
-        unsafe { GetClipboardSequenceNumber() },
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    if ok {
-        Ok(())
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    app.self_seq
+        .store(seq, std::sync::atomic::Ordering::Relaxed);
+    *pasted_file = keep_open.filter(|_| file_ok).map(|handle| (seq, handle));
+    if file_ok && effect_ok && png_ok {
+        Ok(true)
     } else {
         Err("could not set clipboard data".into())
     }
@@ -388,28 +424,25 @@ pub fn put_text(app: &App, text: &str) -> Result<(), String> {
     }
 }
 
-/// Replace mode: swap the clipboard image for the verified compressed PNG, but only if the
-/// clipboard still holds exactly what was captured (same sequence number). Never overwrites
-/// anything the user copied in the meantime.
-pub fn replace_image(app: &App, expected_seq: u32, png: &Path) -> Result<bool, String> {
-    let bytes = std::fs::read(png).map_err(|e| e.to_string())?;
-    let _open = Open::acquire(app.hwnd() as HWND).ok_or("clipboard is busy")?;
-    // SAFETY: clipboard is open; while it is held nobody else can change it.
-    unsafe {
-        if GetClipboardSequenceNumber() != expected_seq {
-            return Ok(false);
-        }
-        EmptyClipboard();
+/// Publish the verified PNG if the clipboard still holds the captured image.
+pub fn replace_image(
+    app: &App,
+    expected_seq: u32,
+    png: &Path,
+    as_file: bool,
+) -> Result<bool, String> {
+    if !as_file {
+        let bytes = std::fs::read(png).map_err(|e| e.to_string())?;
+        return write_image(app, Some(expected_seq), None, Some(&bytes), None);
     }
-    let ok = set(png_format(), &bytes);
-    // SAFETY: plain query.
-    app.self_seq.store(
-        unsafe { GetClipboardSequenceNumber() },
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    if ok {
-        Ok(true)
-    } else {
-        Err("could not set clipboard data".into())
-    }
+
+    // Clipboard file drops reference the cache by path. Deny deletion until the clipboard changes.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(png)
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    write_image(app, Some(expected_seq), Some(png), Some(&bytes), Some(file))
 }
