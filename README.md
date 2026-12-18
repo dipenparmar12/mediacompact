@@ -258,8 +258,15 @@ git clone https://github.com/dipenparmar12/mediacompact.git
 Set-Location mediacompact
 rustup override set stable-x86_64-pc-windows-msvc
 rustup component add rustfmt clippy
+```
+
+### Build the tray and CLI executables
+
+```powershell
 cargo build --release --locked
 ```
+
+The binaries are `target\release\mediacompact-tray.exe` and `target\release\mediacompact.exe`.
 
 To try the new build, first choose **Exit** from the menu of any MediaCompact tray instance you
 already have open. Then run the new tray executable or use the command-line tool.
@@ -269,10 +276,26 @@ Start-Process .\target\release\mediacompact-tray.exe
 .\target\release\mediacompact.exe --help
 ```
 
-Run `powershell -File scripts\build.ps1` for formatting, linting, the regular test suite, and a
-release build. Run `powershell -File scripts\package.ps1` to regenerate `releases\` with the
-installer, portable ZIP, standalone executables, and SHA-256 checksums. If long paths cause linker
-error `LNK1104`, use `-TargetDir C:\mc-target` with either script.
+### Build the installer and distribution files
+
+Run this from the repository root. It builds both executables and embeds them in the installer.
+
+```powershell
+powershell -NoProfile -File .\scripts\package.ps1
+```
+
+The script regenerates the `releases\` directory with these files.
+
+| File | Use |
+|---|---|
+| `MediaCompact-Setup-x64.exe` | Per-user Windows installer |
+| `MediaCompact-x64.exe` | Standalone tray executable |
+| `mediacompact.exe` | Standalone command-line executable |
+| `MediaCompact-portable-x64.zip` | Portable bundle with both executables |
+| `SHA256SUMS.txt` | Checksums for the distribution files |
+
+Run `powershell -File .\scripts\build.ps1` for formatting checks, linting, tests, and a release
+build. If long paths cause linker error `LNK1104`, pass `-TargetDir C:\mc-target` to either script.
 
 The regular tests use an isolated tray instance. For the opt-in tests that use the live clipboard
 and global hotkey, quit MediaCompact first and save anything you need from the clipboard. Run
