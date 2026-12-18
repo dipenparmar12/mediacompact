@@ -4,8 +4,8 @@ Offline screenshot and image optimizer for Windows 10/11: lossless by default, w
 "reduce quality" setting and an optional (off by default) online optimizer.
 
 MediaCompact lives in the system tray. It notices screenshots, images you copy, and files that land
-in folders you choose, then writes a **smaller, verified copy** next to the original. Originals are
-never changed, moved or deleted. **Nothing is uploaded unless you turn on the optional online service**
+in folders you choose, then writes a **smaller, verified copy** next to the original. The optional
+**Original** archive moves originals without changing their contents. **Nothing is uploaded unless you turn on the optional online service**
 (Settings, *Online (optional)*, off by default, asks for your consent first). There is no telemetry,
 no account, and no background service other than the tray app itself.
 
@@ -106,6 +106,14 @@ result as a file on demand.
 go (beside the original, a dedicated folder, a subfolder, or a mirrored tree). New files are
 processed once they have stopped changing; existing files are only processed when you ask
 (*Compress Folder* or `mediacompact batch`).
+
+To separate original screenshots from their optimized copies, open **Settings → Folders**, select
+your Screenshots folder, open **Folder settings**, and enable **After saving a copy, move the
+original to an ignored Original subfolder**. This setting is off by default. With **Save copies**
+set to **Next to the original**, the optimized file stays in the Screenshots folder and the original
+moves into `Screenshots\Original`. MediaCompact skips the archive when watching folders, even
+when subfolders are included. The move applies after a verified copy is saved for a watched file.
+If the archive already has that name, the incoming original gets a numbered name.
 
 ### Command line
 

@@ -111,6 +111,7 @@ Set `path` (the default is empty). Omitted override keys inherit the global valu
 | `destination` | `{"type":"same"}` | see below |
 | `template` | `""` (use global) | file name template |
 | `retention_days` | off | delete this rule's generated outputs after N days, only if unmodified and hash-matching |
+| `archive_original` | `false` | Move the source to an `Original` subfolder beside it after saving a verified smaller copy. Watched jobs leave managed archives alone, including when a parent folder is watched recursively. |
 
 `destination` forms:
 
