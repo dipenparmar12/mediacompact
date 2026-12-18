@@ -189,6 +189,8 @@ Layout: `src/config.rs` settings; `src/compression/` codecs and verification (no
 
 ## Documents
 
-[PRD](docs/PRD.md) · [Architecture and security review](docs/ARCHITECTURE.md) ·
+[Index](docs/README.md) · [Configuration reference](docs/CONFIGURATION.md) ·
+[Development guide](docs/DEVELOPMENT.md) · [PRD](docs/PRD.md) ·
+[Architecture and security review](docs/ARCHITECTURE.md) ·
 [Benchmarks](docs/BENCHMARKS.md) · [Test report](docs/TEST_REPORT.md) ·
 [Third-party licenses](THIRD_PARTY_LICENSES.md) · [License (MIT)](LICENSE)
