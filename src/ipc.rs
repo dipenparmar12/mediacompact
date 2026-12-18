@@ -138,12 +138,23 @@ fn user_sid() -> Option<String> {
     }
 }
 
+/// Integration tests set this to their runner PID to isolate Windows resources.
+pub(crate) fn test_instance_id() -> Option<u32> {
+    std::env::var("MEDIACOMPACT_TEST_INSTANCE")
+        .ok()?
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id != 0)
+}
+
 /// Per-user pipe name. The SID makes it unique to this account.
 pub fn pipe_name() -> Vec<u16> {
-    wide(format!(
-        r"\\.\pipe\MediaCompact-{}",
-        user_sid().unwrap_or_default()
-    ))
+    let sid = user_sid().unwrap_or_default();
+    let mut name = format!(r"\\.\pipe\MediaCompact-{sid}");
+    if let Some(id) = test_instance_id() {
+        name.push_str(&format!("-test-{id}"));
+    }
+    wide(name)
 }
 
 pub enum CallError {

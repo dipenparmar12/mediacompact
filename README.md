@@ -240,8 +240,8 @@ powershell -File scripts\package.ps1        # releases\: exes, installer, portab
 
 If the linker reports `LNK1104` in a deeply nested folder, add `-TargetDir C:\mc-target`.
 Slower tests (a 1,000-file burst; the real clipboard) are `#[ignore]`d:
-`cargo test --release --test e2e -- --ignored --test-threads=1`. The end-to-end tests drive the real
-tray app, so quit MediaCompact before running them.
+`cargo test --release --test e2e -- --ignored --test-threads=1`. The regular build uses a separate
+tray instance. Quit MediaCompact before running the opt-in clipboard and hotkey tests.
 
 Layout: `src/config.rs` settings; `src/compression/` codecs and verification (no UI code);
 `src/job.rs` per-file safety checks; `src/engine.rs` scheduling, dedup, governor, worker control;

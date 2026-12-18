@@ -38,8 +38,8 @@ powershell -File scripts\licenses.ps1         # refresh THIRD_PARTY_LICENSES.md
 ```
 
 - Always `--locked`: `Cargo.lock` is committed and pinned on purpose (supply-chain policy).
-- **Quit MediaCompact before running tests.** End-to-end tests drive the real single-instance tray app;
-  tests run with `--test-threads=1`.
+- End-to-end tests drive a separate tray instance, so the regular build can run while MediaCompact
+  is open. Quit MediaCompact before running the opt-in clipboard and hotkey tests.
 - Linker error `LNK1104` in a deeply nested checkout: pass a short target dir,
   `-TargetDir C:\mc-target`. `package.ps1` already defaults to a short temp path.
 - The installer is built by `package.ps1` with `MC_TRAY_EXE` and `MC_CLI_EXE` pointing at the release

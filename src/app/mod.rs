@@ -442,7 +442,11 @@ fn first_run_wizard(cfg_path: &Path) -> Config {
 
 pub fn run_tray() -> i32 {
     // Single instance: a second launch just opens the running instance's settings.
-    let name = win::wide("Local\\MediaCompact.SingleInstance");
+    let mut name = String::from("Local\\MediaCompact.SingleInstance");
+    if let Some(id) = ipc::test_instance_id() {
+        name.push_str(&format!(".test-{id}"));
+    }
+    let name = win::wide(name);
     // SAFETY: NUL-terminated name; the handle lives for the whole process.
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if mutex.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {

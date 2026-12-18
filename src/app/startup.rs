@@ -10,6 +10,13 @@ use windows_sys::Win32::System::Registry::{
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "MediaCompact";
 
+fn value_name() -> Vec<u16> {
+    match crate::ipc::test_instance_id() {
+        Some(id) => wide(format!("{VALUE}-test-{id}")),
+        None => wide(VALUE),
+    }
+}
+
 fn open(access: u32) -> Option<HKEY> {
     let key = wide(RUN_KEY);
     let mut h: HKEY = std::ptr::null_mut();
@@ -21,7 +28,7 @@ pub fn is_enabled() -> bool {
     let Some(h) = open(KEY_READ) else {
         return false;
     };
-    let name = wide(VALUE);
+    let name = value_name();
     // SAFETY: querying existence only (null data pointer).
     let found = unsafe {
         RegQueryValueExW(
@@ -39,7 +46,7 @@ pub fn is_enabled() -> bool {
 
 pub fn set(enabled: bool, exe: &Path) -> Result<(), String> {
     let h = open(KEY_WRITE).ok_or("cannot open the Run registry key")?;
-    let name = wide(VALUE);
+    let name = value_name();
     // SAFETY: valid key handle; data is a NUL-terminated UTF-16 string of the stated byte length.
     let code = unsafe {
         if enabled {

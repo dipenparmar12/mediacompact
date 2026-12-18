@@ -12,7 +12,7 @@ function Step($name, [scriptblock]$cmd) {
 }
 Step "cargo fmt --check" { cargo fmt --check }
 Step "cargo clippy" { cargo clippy --all-targets --locked -- -D warnings }
-# End-to-end tests drive the real tray app (single instance per user): make sure none is running.
+# End-to-end tests drive a separate tray instance.
 Step "cargo test" { cargo test --locked -- --test-threads=1 }
 Step "cargo build --release --locked" { cargo build --release --locked }
 Write-Host "Release binaries are in $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' })\release"

@@ -1,16 +1,16 @@
-//! End-to-end tests against the real tray process (Windows only). They are serialized because
-//! the tray is a single-instance, per-user program. Tests marked `#[ignore]` are slower or touch
-//! the user's real clipboard: run them with `cargo test --test e2e -- --ignored --test-threads=1`.
+//! End-to-end tests against the real tray process (Windows only). Tests share an instance name
+//! unique to this runner and run serially. Tests marked `#[ignore]` are slower or use system state.
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{DynamicImage, ImageEncoder, RgbImage};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 static SERIAL: Mutex<()> = Mutex::new(());
+static TEST_INSTANCE: Once = Once::new();
 const TRAY: &str = env!("CARGO_BIN_EXE_mediacompact-tray");
 const CLI: &str = env!("CARGO_BIN_EXE_mediacompact");
 
@@ -35,6 +35,11 @@ fn naive_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
 }
 
 fn cli_in(dir: &Path, args: &[&str]) -> (i32, String) {
+    TEST_INSTANCE.call_once(|| {
+        // SAFETY: setting an environment variable is thread-safe on Windows. This test binary
+        // and its child processes use the same instance ID for both direct IPC and CLI requests.
+        unsafe { std::env::set_var("MEDIACOMPACT_TEST_INSTANCE", std::process::id().to_string()) };
+    });
     let out = Command::new(CLI)
         .args(args)
         .env("MEDIACOMPACT_DATA_DIR", dir.join("data"))
@@ -55,7 +60,7 @@ impl Tray {
         fs::write(dir.join("data").join("config.json"), config.to_string()).unwrap();
         assert!(
             cli_in(&dir, &["status"]).0 != 0,
-            "a MediaCompact instance is already running for this user: exit it before running the e2e tests"
+            "the test tray instance is already running"
         );
         let mut cmd = Command::new(TRAY);
         cmd.env("MEDIACOMPACT_DATA_DIR", dir.join("data"))
@@ -297,13 +302,12 @@ fn the_pipe_is_restricted_to_the_current_user() {
 
 #[test]
 fn a_second_launch_opens_settings_in_the_running_instance_and_closing_releases_the_window() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!("mediacompact-e2e-s-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let tray = Tray::start("settings", rule_config(&root, serde_json::json!({})), &[]);
-    let class: Vec<u16> = "MediaCompactSettings\0".encode_utf16().collect();
-    let find = || unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+    let find = || ui::find_class(tray.child.id(), "MediaCompactSettings");
     assert!(find().is_null(), "settings are closed until asked for");
     let before = tray.status()["working_set_mb"].as_u64().unwrap();
 
@@ -670,7 +674,7 @@ fn run_key_value() -> Option<String> {
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             "/v",
-            "MediaCompact",
+            &format!("MediaCompact-test-{}", std::process::id()),
         ])
         .output()
         .ok()?;
@@ -682,14 +686,10 @@ fn run_key_value() -> Option<String> {
 #[test]
 #[ignore = "temporarily writes the HKCU Run registry value"]
 fn start_with_windows_registration_follows_the_setting_and_resume_from_sleep_is_handled() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, PostMessageW, WM_POWERBROADCAST,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_POWERBROADCAST};
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if run_key_value().is_some() {
-        eprintln!(
-            "skipping: a MediaCompact start-with-Windows entry already exists on this machine"
-        );
+        eprintln!("skipping: a start-with-Windows entry already exists for this test instance");
         return;
     }
     let root = std::env::temp_dir().join(format!("mediacompact-e2e-r-{}", std::process::id()));
@@ -717,11 +717,10 @@ fn start_with_windows_registration_follows_the_setting_and_resume_from_sleep_is_
     );
 
     // Resume-from-sleep notification (simulated): the app re-adds its icon, rescans and keeps running.
-    let class: Vec<u16> = "MediaCompactMain\0".encode_utf16().collect();
+    let hwnd = ui::find_class(tray.child.id(), "MediaCompactMain");
+    assert!(!hwnd.is_null());
     // SAFETY: posting a window message to our own tray window.
     unsafe {
-        let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
-        assert!(!hwnd.is_null());
         PostMessageW(hwnd, WM_POWERBROADCAST, 0x12, 0); // PBT_APMRESUMEAUTOMATIC
     }
     let late = root.join("created-while-asleep.png");
@@ -736,7 +735,7 @@ fn start_with_windows_registration_follows_the_setting_and_resume_from_sleep_is_
             "delete",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             "/v",
-            "MediaCompact",
+            &format!("MediaCompact-test-{}", std::process::id()),
             "/f",
         ])
         .output();
@@ -827,22 +826,37 @@ mod ui {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, FindWindowW, GetClassNameW, GetDlgItem, GetWindowTextW, PostMessageW,
-        SendMessageW,
+        EnumChildWindows, FindWindowExW, GetClassNameW, GetDlgItem, GetWindowTextW,
+        GetWindowThreadProcessId, PostMessageW, SendMessageW,
     };
 
     pub fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
 
-    pub fn find_class(class: &str) -> HWND {
-        // SAFETY: NUL-terminated class name.
-        unsafe { FindWindowW(wide(class).as_ptr(), std::ptr::null()) }
+    pub fn find_class(pid: u32, class: &str) -> HWND {
+        find_window(pid, Some(class), None)
     }
 
-    pub fn find_title(title: &str) -> HWND {
-        // SAFETY: NUL-terminated title.
-        unsafe { FindWindowW(std::ptr::null(), wide(title).as_ptr()) }
+    fn find_window(pid: u32, class: Option<&str>, title: Option<&str>) -> HWND {
+        let class = class.map(wide);
+        let title = title.map(wide);
+        let class = class.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let title = title.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let mut window = std::ptr::null_mut();
+        loop {
+            // SAFETY: the optional names are NUL-terminated and the previous window is a handle.
+            window = unsafe { FindWindowExW(std::ptr::null_mut(), window, class, title) };
+            if window.is_null() {
+                return window;
+            }
+            let mut owner = 0;
+            // SAFETY: owner is writable for this query.
+            unsafe { GetWindowThreadProcessId(window, &mut owner) };
+            if owner == pid {
+                return window;
+            }
+        }
     }
 
     pub fn wait_for(limit: Duration, mut f: impl FnMut() -> HWND) -> Option<HWND> {
@@ -911,12 +925,13 @@ mod ui {
     /// Waits for a message box titled `title`, presses the button chosen by the first matching
     /// rule (text in the box -> button), else `default`, and returns the box's text.
     pub fn wait_answer(
+        pid: u32,
         limit: Duration,
         title: &str,
         rules: &[(&str, &str)],
         default: &str,
     ) -> Option<String> {
-        let dlg = wait_for(limit, || find_title(title))?;
+        let dlg = wait_for(limit, || find_window(pid, None, Some(title)))?;
         let text = dialog_text(dlg);
         let button = rules
             .iter()
@@ -967,7 +982,7 @@ fn first_run_wizard_asks_three_questions_and_writes_the_answers() {
     fs::create_dir_all(dir.join("data")).unwrap();
     assert!(
         cli_in(&dir, &["status"]).0 != 0,
-        "quit any running MediaCompact first"
+        "the test tray instance is already running"
     );
     // No config file and no MEDIACOMPACT_NO_WIZARD: this is a first run.
     let child = Command::new(TRAY)
@@ -975,8 +990,10 @@ fn first_run_wizard_asks_three_questions_and_writes_the_answers() {
         .env_remove("MEDIACOMPACT_NO_WIZARD")
         .spawn()
         .unwrap();
+    let pid = child.id();
     let _guard = KillOnDrop(child, dir.clone());
     let welcome = ui::wait_answer(
+        pid,
         Duration::from_secs(10),
         "Welcome to MediaCompact",
         &[],
@@ -995,7 +1012,13 @@ fn first_run_wizard_asks_three_questions_and_writes_the_answers() {
     let mut asked = Vec::new();
     for _ in 0..3 {
         std::thread::sleep(Duration::from_millis(700));
-        match ui::wait_answer(Duration::from_secs(4), "MediaCompact setup", &rules, "No") {
+        match ui::wait_answer(
+            pid,
+            Duration::from_secs(4),
+            "MediaCompact setup",
+            &rules,
+            "No",
+        ) {
             Some(text) => asked.push(text),
             None => break,
         }
@@ -1037,32 +1060,21 @@ fn settings_window_saves_valid_values_and_rejects_invalid_ones_without_touching_
         &[],
     );
     let cfg_path = tray.dir.join("data").join("config.json");
-    let open = || {
-        let status = Command::new(TRAY)
-            .env("MEDIACOMPACT_DATA_DIR", tray.dir.join("data"))
-            .env("MEDIACOMPACT_NO_WIZARD", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        // The window is created before its controls; the Save button is created last.
-        ui::wait_for(Duration::from_secs(5), || {
-            let w = ui::find_class("MediaCompactSettings");
-            if !w.is_null() && ui::has_control(w, 1) {
-                w
-            } else {
-                std::ptr::null_mut()
-            }
-        })
-        .expect("settings window")
-    };
+    let open = || open_settings(&tray);
 
     // Invalid: queue limit 0 is out of range. A message box explains; the file is untouched.
     let before = fs::read_to_string(&cfg_path).unwrap();
     let win = open();
     ui::set_text(win, 122, "0");
     ui::press(win, 1); // Save
-    let text = ui::wait_answer(Duration::from_secs(8), "Settings not saved", &[], "OK")
-        .expect("error box");
+    let text = ui::wait_answer(
+        tray.child.id(),
+        Duration::from_secs(8),
+        "Settings not saved",
+        &[],
+        "OK",
+    )
+    .expect("error box");
     assert!(text.contains("queue_limit"), "{text}");
     assert_eq!(
         fs::read_to_string(&cfg_path).unwrap(),
@@ -1082,6 +1094,7 @@ fn settings_window_saves_valid_values_and_rejects_invalid_ones_without_touching_
     ui::press(win, 1);
     assert!(
         wait(Duration::from_secs(5), || ui::find_class(
+            tray.child.id(),
             "MediaCompactSettings"
         )
         .is_null()),
@@ -1121,6 +1134,7 @@ fn settings_window_saves_valid_values_and_rejects_invalid_ones_without_touching_
     ui::set_text(win, 121, "1");
     ui::press(win, 2);
     assert!(wait(Duration::from_secs(5), || ui::find_class(
+        tray.child.id(),
         "MediaCompactSettings"
     )
     .is_null()));
@@ -1183,7 +1197,7 @@ fn open_settings(tray: &Tray) -> windows_sys::Win32::Foundation::HWND {
         .unwrap();
     assert!(status.success());
     ui::wait_for(Duration::from_secs(5), || {
-        let w = ui::find_class("MediaCompactSettings");
+        let w = ui::find_class(tray.child.id(), "MediaCompactSettings");
         if !w.is_null() && ui::has_control(w, 1) {
             w
         } else {
@@ -1205,7 +1219,7 @@ fn settings_offer_plain_quality_choices_and_ask_before_enabling_the_online_servi
     let watch = root.join("watch");
     fs::create_dir_all(&watch).unwrap();
     let tray = Tray::start("ui2", rule_config(&watch, serde_json::json!({})), &[]);
-    let closed = || ui::find_class("MediaCompactSettings").is_null();
+    let closed = || ui::find_class(tray.child.id(), "MediaCompactSettings").is_null();
 
     // "Balanced (reduce quality 25%)" is choice 3 of the quality box; the online service is off.
     let win = open_settings(&tray);
@@ -1225,8 +1239,14 @@ fn settings_offer_plain_quality_choices_and_ask_before_enabling_the_online_servi
     ui::send(win, 102, 0x14E, 6, 0);
     ui::set_text(win, 152, "95");
     ui::press(win, 1);
-    let t =
-        ui::wait_answer(Duration::from_secs(8), "Settings not saved", &[], "OK").expect("error");
+    let t = ui::wait_answer(
+        tray.child.id(),
+        Duration::from_secs(8),
+        "Settings not saved",
+        &[],
+        "OK",
+    )
+    .expect("error");
     assert!(t.contains("reduction_percent"), "{t}");
     ui::set_text(win, 152, "35");
     ui::press(win, 1);
@@ -1239,6 +1259,7 @@ fn settings_offer_plain_quality_choices_and_ask_before_enabling_the_online_servi
     ui::set_text(win, 203, "my-secret-test-key");
     ui::press(win, 1);
     let t = ui::wait_answer(
+        tray.child.id(),
         Duration::from_secs(8),
         "Send pictures to an online service?",
         &[],
@@ -1248,13 +1269,14 @@ fn settings_offer_plain_quality_choices_and_ask_before_enabling_the_online_servi
     assert!(t.contains("api.tinify.com"), "{t}");
     std::thread::sleep(Duration::from_millis(500));
     assert!(
-        !ui::find_class("MediaCompactSettings").is_null(),
+        !ui::find_class(tray.child.id(), "MediaCompactSettings").is_null(),
         "still open after No"
     );
     assert_eq!(saved_config(&tray)["external"]["enabled"], false);
     // "Yes" saves it, with the key stored encrypted.
     ui::press(win, 1);
     ui::wait_answer(
+        tray.child.id(),
         Duration::from_secs(8),
         "Send pictures to an online service?",
         &[],
@@ -1288,14 +1310,21 @@ fn the_folder_dialog_edits_one_folder_and_cancel_changes_nothing() {
     let tray = Tray::start("fdlg", rule_config(&watch, serde_json::json!({})), &[]);
     let dialog = || {
         ui::wait_for(Duration::from_secs(5), || {
-            ui::find_class("MediaCompactFolder")
+            ui::find_class(tray.child.id(), "MediaCompactFolder")
         })
     };
 
     let win = open_settings(&tray);
     // Without a selection the button explains what to do.
     ui::press(win, 144);
-    ui::wait_answer(Duration::from_secs(5), "Folder settings", &[], "OK").expect("hint");
+    ui::wait_answer(
+        tray.child.id(),
+        Duration::from_secs(5),
+        "Folder settings",
+        &[],
+        "OK",
+    )
+    .expect("hint");
     ui::send(win, 140, 0x186, 0, 0); // select the first folder
     ui::press(win, 144);
     let d = dialog().expect("folder dialog");
@@ -1307,11 +1336,13 @@ fn the_folder_dialog_edits_one_folder_and_cancel_changes_nothing() {
     ui::set_text(d, 313, "20");
     ui::press(d, 1);
     assert!(wait(Duration::from_secs(5), || ui::find_class(
+        tray.child.id(),
         "MediaCompactFolder"
     )
     .is_null()));
     ui::press(win, 1);
     assert!(wait(Duration::from_secs(5), || ui::find_class(
+        tray.child.id(),
         "MediaCompactSettings"
     )
     .is_null()));
@@ -1343,16 +1374,24 @@ fn the_folder_dialog_edits_one_folder_and_cancel_changes_nothing() {
         ui::send(d, id, 0xF1, 0, 0);
     }
     ui::press(d, 1);
-    let t =
-        ui::wait_answer(Duration::from_secs(5), "Folder settings", &[], "OK").expect("explained");
+    let t = ui::wait_answer(
+        tray.child.id(),
+        Duration::from_secs(5),
+        "Folder settings",
+        &[],
+        "OK",
+    )
+    .expect("explained");
     assert!(t.contains("file type"), "{t}");
     ui::press(d, 2);
     assert!(wait(Duration::from_secs(5), || ui::find_class(
+        tray.child.id(),
         "MediaCompactFolder"
     )
     .is_null()));
     ui::press(win, 2);
     assert!(wait(Duration::from_secs(5), || ui::find_class(
+        tray.child.id(),
         "MediaCompactSettings"
     )
     .is_null()));
