@@ -8,8 +8,10 @@ $rows = foreach ($l in $lines) {
     $parts = $l -split "\|", 3
     if ($parts[0] -match "^mediacompact ") { continue }
     $name = ($parts[0] -replace " \(\*\)$", "" -replace " \(proc-macro\)$", "").Trim()
-    "| $name | $($parts[1].Trim()) | $($parts[2].Trim()) |"
+    $repo = ($parts[2] -replace " \(\*\)$", "").Trim()
+    "| $name | $($parts[1].Trim()) | $repo |"
 }
+$rows = $rows | Sort-Object -Unique
 $md = @"
 # Third-party licenses
 

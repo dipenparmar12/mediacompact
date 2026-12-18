@@ -31,7 +31,6 @@ that this notice accompany binary distributions; it ships with every release.
 | constant_time_eq v0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://codeberg.org/cesarb/constant_time_eq |
 | cpufeatures v0.3.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | crc32fast v1.5.6 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast |
-| crc32fast v1.5.6 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast (*) |
 | equivalent v1.0.3 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent |
 | fdeflate v0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate |
 | flate2 v1.1.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |
@@ -55,11 +54,9 @@ that this notice accompany binary distributions; it ships with every release.
 | oxipng v10.2.1 | MIT | https://github.com/oxipng/oxipng |
 | png v0.18.1 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png |
 | proc-macro2 v1.0.107 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 |
-| proc-macro2 v1.0.107 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 (*) |
 | pxfm v0.2.2 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm |
 | quick-error v2.0.1 | MIT/Apache-2.0 | http://github.com/tailhook/quick-error |
 | quote v1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
-| quote v1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote (*) |
 | rgb v0.8.53 | MIT | https://github.com/kornelski/rust-rgb |
 | rustc-hash v2.1.5 | Apache-2.0 OR MIT | https://github.com/rust-lang/rustc-hash |
 | serde v1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
@@ -68,7 +65,6 @@ that this notice accompany binary distributions; it ships with every release.
 | serde_json v1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
 | simd-adler32 v0.3.10 | MIT | https://github.com/mcountryman/simd-adler32 |
 | syn v3.0.10 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |
-| syn v3.0.10 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn (*) |
 | unicode-ident v1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident |
 | webp v0.3.1 | MIT OR Apache-2.0 | https://github.com/jaredforth/webp.git |
 | windows-link v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |

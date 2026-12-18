@@ -16,14 +16,18 @@ src/
     jpeg.rs            libjpeg coefficient transcode (FFI), metadata comparison
     webp.rs            RIFF inspection, libwebp lossless encode
     verifier.rs        bounded decode, pixel fingerprints
+    quant.rs           median-cut + k-means palette quantizer, dithering, PSNR metric (no dependencies)
+    reduced.rs         "reduce quality" mode: palette/quality searches against a PSNR floor, online step
   job.rs               one file in, one Report out: read-only access, identity checks, naming, publish
   storage/             output naming + atomic publish, index (dedup/history/stats), cache, log
   queue.rs             bounded descriptor queue: coalescing, debounce, overflow flags, pause
   resources.rs         governor: pure decide() over a snapshot, Win32 probes
   engine.rs            per-job flow: filters, dedup, governor, readiness, worker, recording
   worker.rs            isolated worker process + Job Object limits, timeout, cancellation
+  external.rs          optional online optimizer client (WinHTTP, DPAPI key); used only by reduced mode
   ipc.rs               named pipe, current-user DACL, typed requests
-  app/                 tray, hidden window, watcher, clipboard, settings, startup, icon
+  app/                 tray, hidden window, watcher, clipboard, startup, icon;
+                       settings.rs (five tabs), rules.rs (folder dialog), ui.rs (control helpers, presets)
   cli.rs               commands, routing to a running instance
   bin/mediacompact-tray.rs   main.rs (CLI)
 ```
@@ -82,6 +86,15 @@ the output decodes to exactly the resized pixels. Candidates are tried in a boun
 format; Balanced and Maximum: PNG then WebP) and the smallest *verified* one that satisfies the
 savings thresholds wins.
 
+**Reduced mode is not lossless and is verified differently.** The winning candidate is decoded by an
+independent decoder, must have identical dimensions, and must reach the quality floor
+`14 + 0.3 x (100 - reduction)` dB PSNR against the source (alpha is included in the metric). Palette
+PNG and lossy WebP/JPEG candidates are searched by binary search (palette sizes 256 down to 4; quality
+20-95) within a time budget of 70% of the job timeout. If nothing both beats the original and reaches
+the floor, the job falls back to the lossless pipeline. An online result must pass the same decode,
+dimension and PSNR checks before it can be used. PSNR is a coarse metric: it does not model human
+vision, so the floor is a guarantee of *numerical* closeness, not of looking identical.
+
 Honest limits: BMP verification compares against the `image` crate's own BMP decode; a decoder bug
 shared by source and check would not be caught. WebP is skipped when it could drop information
 (16-bit, grayscale, PNG ancillary chunks in strict mode).
@@ -92,7 +105,7 @@ shared by source and check would not be caught. WebP is skipped when it could dr
 |---|---|
 | Idle CPU | Everything blocks: `GetMessageW`, `ReadDirectoryChangesW`, `ConnectNamedPipe`, `WaitForSingleObject`, condition variables. No timers. |
 | Idle memory | Small process, no thumbnails, codecs only touched in the worker, settings window created/destroyed on demand. |
-| Per-job memory | Header read first; estimate = 3 x decoded size + 2 x encoded size must fit the budget, else *deferred*. Job Object enforces the limit. |
+| Per-job memory | Header read first; estimate = 3 x decoded size + 2 x encoded size must fit the budget (reduced mode: 32 bytes per pixel + 2 x encoded + 16 MB), else *deferred*. Job Object enforces the limit. |
 | Queue | Fixed bound, descriptors only. |
 | Disk | Temp file + verified publish; candidate headroom (2 x input) added to the 500 MB floor; permanent output budget; cache budget; bounded history/log. |
 | Priority | Worker at below-normal priority; optional hard CPU cap. |
@@ -105,7 +118,8 @@ handling and the build. Reviewed by reading the code and by the tests listed in
 
 | Area | Finding |
 |---|---|
-| Network | None. No networking crates in the dependency tree (61 crates, checked with `cargo tree`), no socket/HTTP API calls in the source, no listener. The only IPC is the local named pipe. No update check. |
+| Network | **Off by default.** No networking crates in the dependency tree (56 crates, checked with `cargo tree`), no listener, no update check, no telemetry. The only network code is `src/external.rs` (WinHTTP from the OS), reached only when the user enabled the online service, accepted the upload notice and chose a reduce-quality mode; see the next row. The only IPC is the local named pipe. |
+| Online service (optional) | Needs `enabled` **and** `consent` (set by the Settings dialog, re-asked when the service address changes) **and** reduced mode. HTTPS only (plain http only for localhost, used by the tests). Redirects are never followed; the result address must be on the service's own host (so the key is never sent elsewhere); response sizes are capped (64 MB image, 1 MB JSON); uploads are capped per picture (5 MB default) and per month (500 default, counted in the index); the key is stored with DPAPI (current-user scope, extra entropy) or read from an environment variable, is never logged, never shown again after saving, and is sent only to the configured host. The call runs inside the worker (Job Object, timeout). Results are discarded unless they decode, match the dimensions and reach the quality floor. A failure of any kind falls back to the local result. Tested against a local mock of the TinyPNG protocol only. Residual risk: whatever the service does with an uploaded picture is outside this program's control. |
 | Privileges | Runs as the user, `asInvoker`; installer writes only HKCU and `%LOCALAPPDATA%`. |
 | IPC | Pipe name includes the user's SID; created with `D:P(A;;GA;;;<user SID>)` (verified by test: exactly one ACE, no Everyone/Users/Administrators/SYSTEM); `PIPE_REJECT_REMOTE_CLIENTS`; first instance created with `FILE_FLAG_FIRST_PIPE_INSTANCE` so a pre-created squatter is detected; 8 instances max; messages capped at 1 MB; closed set of typed commands (`status pause resume compress batch cache_clean reload settings exit`); no command executes anything or accepts a shell string. |
 | Untrusted images | Magic bytes sniffed; header parsed before pixel allocation (dimensions, megapixel limit, memory estimate, decoder allocation limit); decoding happens in the worker under a Job Object memory limit and a timeout; decoder panics are caught; JPEG goes through C code (mozjpeg) whose fatal errors unwind into `catch_unwind` and, worst case, kill only the worker. Corrupt, truncated and bomb-sized inputs are covered by tests. |
@@ -115,7 +129,7 @@ handling and the build. Reviewed by reading the code and by the tests listed in
 | Config | `deny_unknown_fields`; every number range-checked; templates and suffixes validated; invalid files are reported and never overwritten (a backup is made before Settings saves over one). A UTF-8 byte-order mark is accepted. Only `schema_version` 1 exists, so there is no migration code yet; a file with another version is refused with a clear message instead of being guessed at. |
 | Logging | Messages contain paths and sizes only, never pixels or clipboard text; `doctor` redacts profile paths unless asked. |
 | Debug hooks | Fault-injection and worker-path overrides exist only in debug builds (`cfg(debug_assertions)`) and are absent from release binaries. |
-| Supply chain | `Cargo.lock` is committed and every build uses `--locked`; `cargo audit` reported no advisories for the 68 locked packages, test-only ones included (1,659 advisories loaded, run on 2026-12-18); all licenses are permissive (see THIRD_PARTY_LICENSES.md); C code from mozjpeg, libwebp, libdeflate and BLAKE3 is compiled from the crates' vendored sources. |
+| Supply chain | `Cargo.lock` is committed and every build uses `--locked`; `cargo audit` reported no advisories for the 68 locked packages, test-only ones included (1,659 advisories, local database, run on 2026-12-18); all licenses are permissive (see THIRD_PARTY_LICENSES.md); C code from mozjpeg, libwebp, libdeflate and BLAKE3 is compiled from the crates' vendored sources. |
 | Build | Release profile: `opt-level = "s"`, LTO, one codegen unit, stripped. Binaries are **not code-signed**. |
 
 Known residual risks: unsafe FFI to libjpeg (mitigated by process isolation); a hard link
@@ -140,3 +154,14 @@ reclaimed disk), extra disk used by permanent copies against its budget, and cac
 - **Index is derived state**: written without `fsync` and moved aside if corrupt. Config is written
   with `fsync`.
 - **No `notify` crate**: `ReadDirectoryChangesW` is about 100 lines and avoids a dependency.
+- **Own quantizer instead of pngquant/libimagequant**: libimagequant is GPL-3 and cannot be combined
+  with this MIT program. `quant.rs` is a small median-cut + k-means + serpentine Floyd-Steinberg
+  quantizer that handles alpha. It is not as good as libimagequant on every image; the PSNR floor and
+  the lossless fallback keep the result safe whatever it produces.
+- **No zopfli**: measured on this program's benchmark set it saved 0-2.5% over libdeflate level 12
+  for about 100 times the time, ignored the timeout, and on two files made the output larger.
+  "Maximum" effort therefore means "compare more candidates", not "slower deflate".
+- **Name-based skip**: files whose name contains a generated marker (`compressed`, `reduced`,
+  `ai_optimized`, or a word from the user's own name template) are skipped before any work; the
+  watcher also ignores events for files already known by identity, which stops cloud-sync "touch"
+  storms from refilling the queue. `--force` bypasses the name rule.

@@ -67,6 +67,16 @@ foreach ($effort in @("eco", "balanced")) {
         $r = & $Bench "$Work\$f" $effort | ConvertFrom-Json; $r | Add-Member effort $effort; $results += $r
     }
 }
+# Strongest lossless (zopfli) and reduced-quality levels on the same images
+foreach ($f in @("text-1080p.png", "ui-1080p.png", "photo-1080p.png", "photo-1080p.jpg")) {
+    $r = & $Bench "$Work\$f" maximum smallest - | ConvertFrom-Json; $r | Add-Member effort maximum; $results += $r
+}
+foreach ($pct in @(10, 25, 50)) {
+    foreach ($f in @("text-1080p.png", "ui-1080p.png", "photo-1080p.png", "photo-1080p.jpg", "photo-4k.png")) {
+        $r = & $Bench "$Work\$f" balanced smallest - reduced $pct | ConvertFrom-Json
+        $r | Add-Member effort "reduced-$pct%"; $results += $r
+    }
+}
 # "already optimized": the optimizer's own output goes back in and should be left alone
 foreach ($f in @("text-1080p.png", "ui-1080p.png", "photo-1080p.jpg")) {
     $once = "$Work\once-$f"
@@ -74,4 +84,4 @@ foreach ($f in @("text-1080p.png", "ui-1080p.png", "photo-1080p.jpg")) {
     $r = & $Bench $once balanced | ConvertFrom-Json; $r.file = "already-optimized-$f"; $r | Add-Member effort balanced; $results += $r
 }
 $results | ConvertTo-Json | Set-Content $Out -Encoding utf8
-$results | Format-Table file, effort, status, format, in, out, ms, peak_ws_mb -AutoSize
+$results | Format-Table file, effort, status, format, in, out, psnr, ms, peak_ws_mb -AutoSize

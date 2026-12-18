@@ -1,19 +1,24 @@
 # MediaCompact
 
-Offline, lossless screenshot and image optimizer for Windows 10/11.
+Offline screenshot and image optimizer for Windows 10/11: lossless by default, with an optional
+"reduce quality" setting and an optional (off by default) online optimizer.
 
 MediaCompact lives in the system tray. It notices screenshots, images you copy, and files that land
 in folders you choose, then writes a **smaller, verified copy** next to the original. Originals are
-never changed, moved or deleted. Nothing is uploaded: there is no network code in the program, no
-telemetry, no account, and no background service other than the tray app itself.
+never changed, moved or deleted. **Nothing is uploaded unless you turn on the optional online service**
+(Settings, *Online (optional)*, off by default, asks for your consent first). There is no telemetry,
+no account, and no background service other than the tray app itself.
 
-- **Lossless by default.** Every copy is decoded again and compared pixel by pixel (and, for
+- **Lossless by default, lossy only when you choose it.** Every copy is decoded again and compared pixel by pixel (and, for
   PNG and JPEG, metadata is compared too) before it is published. A copy that is not provably
   identical is thrown away.
 - **Small.** About 2.5 MB per program, about 12 MB of memory while idle (2 MB after the settings window has been closed), no CPU use while idle
   (measurements in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 - **Careful with your machine.** One worker at a time, at below-normal priority, in a separate
   process with a memory limit and a timeout. It waits when RAM, CPU or disk space are low.
+
+A picture whose name already says "compressed" (or "_reduced", "_ai_optimized", or any word from your
+own name pattern) is skipped, so copies are never compressed again. `--force` overrides this.
 
 > **What "smaller" means.** Lossless compression reduces the *file size you upload or send*. It
 > does not free disk space (the original is kept, so a copy adds to disk use) and it does **not**
@@ -37,6 +42,29 @@ Not code-signed, so Windows SmartScreen may warn on first run. Verify the SHA-25
 Uninstall from *Apps & features*, or run `uninstall.exe` in the install folder. It removes the
 program, the start-with-Windows entry, the clipboard cache and the logs, and asks whether to keep
 your settings. Your images and the optimized copies are never deleted.
+
+## How small should the copies be?
+
+*Settings -> Quality* offers plain choices (no JSON needed). Measured on eight real Windows
+screenshots (4.1 MB in total, PNGs with colour-profile chunks), at the *Better* speed:
+
+| Choice | What changes | Result |
+|---|---|---|
+| Exact copy (lossless) | nothing: same pixels, same hidden data | 19% smaller (17% at *Fast*) |
+| Exact pixels, drop hidden extras | same pixels, colour-profile notes may be dropped; often saved as lossless WebP | 43% smaller |
+| Visually identical (reduce 10%) | tiny colour changes, 41 dB or better | 72% smaller |
+| Balanced (reduce 25%) | slightly softer when zoomed in, 36.5 dB or better | 92% smaller |
+| Smaller / Smallest (40% / 60%) | visibly lower quality | about 95% (measured at 50%: 94.6%) |
+| Resize for AI chats | long edge limited to 1568 px | depends on size |
+
+This is why an online optimizer such as TinyPNG shrinks a screenshot far more than a lossless tool:
+it reduces the number of colours (lossy). MediaCompact does the same on your computer in the
+*reduce quality* choices, and **checks every result**: the copy must stay above a quality floor
+(peak signal-to-noise ratio, 14 + 0.3 x (100 - reduction) dB: 41 dB at 10%, 36.5 dB at 25%, 29 dB at
+50%). If no lossy result reaches the floor and is smaller, the lossless result is used instead.
+Lossy copies are named `_reduced`; they replace nothing. Lossless compression alone cannot match
+these numbers; that is a property of lossless PNG, not a missing feature (zopfli was measured and
+rejected: 0-2.5% extra for about 100 times the time).
 
 ## Use
 
@@ -81,8 +109,10 @@ mediacompact config validate
 mediacompact doctor                           # checks config, worker, resources, instance
 ```
 
-Options: `--format smallest|png|webp|original`, `--mode strict|pixel|ai`,
-`--effort eco|balanced|maximum`, `--output <dir>`, `--json`, `--dry-run`, `--config <file>`.
+`mediacompact compress shot.png --reduction 25` makes a reduced-quality copy (`shot_reduced.png`).
+Options: `--format smallest|png|webp|original`, `--mode strict|pixel|reduced|ai`, `--reduction 1-90`
+(implies `--mode reduced`), `--effort eco|balanced|maximum`, `--output <dir>`, `--force` (also process
+files named "compressed"), `--json`, `--dry-run`, `--config <file>`.
 Exit codes: `0` success, `1` error, `2` invalid arguments, `3` skipped, `4` deferred for resources.
 
 If the tray app is running, commands go to it over a named pipe that only your Windows account can
@@ -96,6 +126,9 @@ open. Otherwise they run on their own under exactly the same safety rules. There
 | BMP | PNG, or lossless WebP if smaller | lossless conversion; BMP with an embedded colour profile is skipped |
 | JPEG | JPEG | coefficient-preserving re-encode (like `jpegtran -optimize`); EXIF/ICC/comments copied byte for byte; Balanced and Maximum also make it progressive |
 | WebP (lossless) | WebP | re-encoded with libwebp |
+| PNG, BMP (*reduce quality*) | palette PNG or lossy WebP | own median-cut quantizer with dithering and alpha, or lossy WebP; the smallest result above the quality floor wins |
+| JPEG (*reduce quality*) | JPEG or WebP | mozjpeg re-encode at the lowest quality that stays above the floor; EXIF/ICC copied |
+| WebP (lossy, *reduce quality* only) | WebP | re-encoded at lower quality |
 
 **Skipped on purpose, never damaged:** animated PNG, animated or lossy WebP, GIF, anything with
 metadata that cannot be carried over in strict mode, symlinks and junctions, files that are too
@@ -103,12 +136,14 @@ small (default 100 KB), too large (50 MB) or too big in pixels (20 MP), and copi
 less than 5% **and** 10 KB.
 
 Modes: **Strict lossless** (default), **Pixel lossless** (may drop safe metadata, may change the
-internal representation), **AI optimized** (opt-in, *not lossless*: shrinks the long edge to
+internal representation), **Reduced** (lossy, `reduction_percent` 1-90, output named `_reduced`; needs
+about 32 bytes of memory per pixel, so raise the memory limit to 512 MB or more for 4K images),
+**AI optimized** (opt-in, *not lossless*: shrinks the long edge to
 1568 px by default, output named `_ai_optimized`). Effort: **Eco** (default; tries one format),
 **Balanced** and **Maximum** (compare PNG and WebP one after the other).
 
 Not implemented: TIFF, SVG, AVIF, JPEG XL, GIF/APNG optimization, audio/video, lossy re-encoding
-of any kind outside AI mode. GIF and APNG are skipped because frame and timing verification is not
+of any kind outside the Reduced and AI modes. GIF and APNG are skipped because frame and timing verification is not
 built.
 
 ## Safety and limits
@@ -130,10 +165,32 @@ built.
 - Bounded local files: history 500 entries / 2 MB, logs 2 MB. No image data is logged; paths are
   redacted in `mediacompact doctor` output unless you pass `--show-paths`.
 
+## Online service (optional, off by default)
+
+Settings -> *Online (optional)*. When enabled, **and** you accepted the upload notice, **and** a
+*reduce quality* choice is active, a copy of a picture can also be sent to an online optimizer. Its
+answer is used only if it is smaller than the local result and still above the quality floor and
+has the same dimensions; otherwise the local result is used. A failing, slow or refusing service
+never fails a job.
+
+- **TinyPNG** is built in (enter your API key; about 500 free compressions a month). Any other
+  service can be configured: address, how the key is sent (Basic, Bearer, a header, none) and how the
+  result comes back (a `Location` header, a JSON field, or the image itself). The integration was
+  tested against a local imitation of the TinyPNG protocol, **not** against the real service.
+- Privacy and safety: HTTPS only (plain http only for this computer, for testing); redirects are never
+  followed and the result address must be on the same host; the key is stored encrypted for your
+  Windows account (DPAPI) or read from an environment variable (`MEDIACOMPACT_API_KEY`); uploads
+  per month are limited (500 by default) and counted; the service is skipped when the local result
+  already saved 60% or more, and for pictures over 5 MB. The service's own terms apply to what you
+  upload.
+
 ## Configuration
 
 `%LOCALAPPDATA%\MediaCompact\config.json` (or `data\config.json` in portable mode). The Settings
-window covers everyday options; per-folder rules are edited in the file (*Edit rules file...*).
+window has five tabs (Quality, Folders, Clipboard and general, Online, Limits) and a *Folder
+settings* dialog per folder (sub-folders, file types, where copies go, naming, quality, minimum size,
+clean-up after N days), so the file never needs to be edited by hand; experts can still use
+*Edit settings file...*.
 Unknown keys are rejected so typos are caught, an invalid file is never overwritten, and saves are
 atomic. Example folder rule:
 
@@ -166,6 +223,9 @@ Template tokens: `{name} {suffix} {ext} {format} {saved_percent}`. Destinations:
   memory so it does not repeat work, but a file whose history entry was evicted *and* that is
   touched again later is processed again (it gets a numbered copy).
 - Binaries are not code-signed.
+- Reduced quality is lossy by design and is the only mode (besides AI) in which pixels change. It
+  needs far more memory than lossless modes (about 32 bytes per pixel).
+- The online service integration has not been run against a real account.
 
 ## Build
 
@@ -184,13 +244,11 @@ tray app, so quit MediaCompact before running them.
 Layout: `src/config.rs` settings; `src/compression/` codecs and verification (no UI code);
 `src/job.rs` per-file safety checks; `src/engine.rs` scheduling, dedup, governor, worker control;
 `src/worker.rs` isolated worker; `src/queue.rs`, `src/resources.rs`, `src/storage/`;
-`src/ipc.rs` named pipe; `src/app/` tray, watcher, clipboard, settings; `src/cli.rs`;
+`src/ipc.rs` named pipe; `src/app/` tray, watcher, clipboard, settings and folder dialog; `src/external.rs` the optional online client; `src/cli.rs`;
 `installer/` the setup program. Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Documents
 
-[Index](docs/README.md) · [Configuration reference](docs/CONFIGURATION.md) ·
-[Development guide](docs/DEVELOPMENT.md) · [PRD](docs/PRD.md) ·
-[Architecture and security review](docs/ARCHITECTURE.md) ·
+[PRD](docs/PRD.md) · [Architecture and security review](docs/ARCHITECTURE.md) ·
 [Benchmarks](docs/BENCHMARKS.md) · [Test report](docs/TEST_REPORT.md) ·
 [Third-party licenses](THIRD_PARTY_LICENSES.md) · [License (MIT)](LICENSE)

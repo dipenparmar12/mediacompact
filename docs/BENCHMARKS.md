@@ -23,7 +23,7 @@ Windows 10 was not tested.
 | Core executable | <= 30 MB | 2.4 MB (tray), 2.5 MB (CLI) | met |
 | Installation | <= 50 MB | about 10.1 MB on disk (tray 2.4 + CLI 2.5 + uninstaller 5.2); nothing is downloaded at run time | met |
 | Startup | <= 2 s | median 47 ms, worst 227 ms (10 runs, process start until the control pipe answers) | met |
-| Network | zero | 0 TCP connections or listeners, 0 UDP endpoints for the tray and its workers; no networking crates in the dependency tree | met (connection table and code review; no packet capture) |
+| Network | zero with the online service off (the default) | 0 TCP connections or listeners, 0 UDP endpoints for the tray and its workers; no networking crates in the dependency tree | met (connection table and code review; no packet capture) |
 | Queue | 32 bounded descriptors | peak 32 during a 1,003-file burst | met |
 
 ## Idle (30 minutes, then 10 minutes on the final build)
@@ -71,6 +71,66 @@ as expected for lossless JPEG. Already optimized files are detected and left alo
 so the WebP candidate is not eligible (real Windows screenshots often carry the same chunks; Pixel
 lossless mode lifts the restriction).
 
+## Second run: improved lossless, Maximum, and reduced quality
+
+Same machine and script (`run-throughput.ps1`, raw data `results/throughput-v2.json`), after the
+changes for the reduced-quality mode. This run **supersedes the table above where the two differ**:
+Balanced improved (text 117 -> 114 KB, UI 15 -> 13 KB) because of libdeflate level 12 instead of the
+default. Single runs, not averaged. "lossless" in the PSNR column means no lossy candidate was both
+smaller and above the quality floor, so the lossless result was used (that is the designed fallback).
+
+| Image | Setting | Result | Format | Input KB | Output KB | Saved | PSNR dB | Time ms | Peak MB |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| text-1080p.png | eco | compressed | png | 156 | 124 | 20.9% | - | 433 | 23 |
+| text-1080p.png | balanced | compressed | png | 156 | 114 | 27.3% | - | 1305 | 24 |
+| text-1080p.png | maximum | compressed | png | 156 | 114 | 27.3% | - | 4540 | 23 |
+| ui-1080p.png | balanced | compressed | png | 32 | 13 | 58.3% | - | 1003 | 22 |
+| photo-1080p.png | balanced | compressed | png | 5466 | 3276 | 40.1% | - | 1858 | 36 |
+| photo-4k.png | balanced | compressed | png | 21847 | 13028 | 40.4% | - | 7413 | 116 |
+| text-1080p.png | reduced 10% | compressed | png | 156 | 12 | 92.3% | 41.4 | 1203 | 39 |
+| text-1080p.png | reduced 25% | compressed | png | 156 | 12 | 92.4% | 37.5 | 1478 | 39 |
+| text-1080p.png | reduced 50% | compressed | png | 156 | 12 | 92.6% | 31.4 | 2708 | 39 |
+| ui-1080p.png | reduced 10/25/50% | compressed | webp | 32 | 4 | 86.7% | lossless | 2.9-3.9 s | 53 |
+| photo-1080p.png | reduced 10% | compressed | webp | 5466 | 3172 | 42.0% | lossless | 3082 | 90 |
+| photo-1080p.png | reduced 25% | compressed | webp | 5466 | 295 | 94.6% | 36.7 | 2470 | 47 |
+| photo-1080p.png | reduced 50% | compressed | webp | 5466 | 14 | 99.7% | 35.3 | 4248 | 47 |
+| photo-1080p.jpg | reduced 10% | compressed | jpg | 266 | 52 | 80.5% | 41.2 | 1172 | 34 |
+| photo-1080p.jpg | reduced 25% | compressed | jpg | 266 | 18 | 93.4% | 36.9 | 1294 | 34 |
+| photo-4k.png | reduced 10% | compressed | webp | 21847 | 12619 | 42.2% | lossless | 12672 | 320 |
+| photo-4k.png | reduced 25% | compressed | webp | 21847 | 756 | 96.5% | 36.5 | 8504 | 170 |
+| photo-4k.png | reduced 50% | compressed | webp | 21847 | 37 | 99.8% | 35.8 | 15079 | 172 |
+
+Reading this honestly:
+
+- The test images are synthetic (smooth gradients, flat colour, rendered text, blob noise). They are
+  far easier to quantize than real photographs, so "99.8%" says what the algorithm can do on
+  smooth content, **not** what to expect from a camera photo. The real-screenshot table below is the
+  realistic one.
+- The noisy photo at 10% could not reach 41 dB cheaply and fell back to lossless, as designed.
+- **Maximum is not better than Balanced** on this set (identical sizes, 3-4 times the time).
+  Zopfli, the usual "maximum" deflate, was tried and rejected (see ARCHITECTURE.md).
+- Peak memory for reduced mode is about 40 bytes per pixel (320 MB for 4K at 10%); the memory
+  estimate uses 32 bytes per pixel, so 4K pictures need `memory_mb` of 512 or more.
+
+### Real screenshots
+
+Eight real Windows screenshots from the machine's own Screenshots folder (4.1 MB in total, PNG with
+sRGB and gAMA chunks), read only, measured with `examples/bench.rs`:
+
+| Setting | Saved (total) |
+|---|---:|
+| Strict lossless, Eco | 16.8% |
+| Strict lossless, Balanced | 19.4% |
+| Pixel lossless, Balanced (lossless WebP) | 43.4% |
+| Reduced 10% (41 dB or better) | 71.8% |
+| Reduced 25% (36.5 dB or better) | 91.8% |
+| Reduced 50% (29 dB or better) | 94.6% |
+
+The first row matches what the app achieved in real use before this change (56 files, 25.6% on
+average, between 9.5% and 46%): lossless PNG recompression is limited to about a fifth of the file
+for typical screenshots. Online optimizers get their large percentages from lossy colour reduction,
+which the reduced rows reproduce on this computer.
+
 ## Burst of 1,003 files
 
 `cargo test --release --test e2e a_burst -- --ignored`: 1,003 small PNGs (21 distinct contents, 3
@@ -102,6 +162,8 @@ disk and memory-estimate code paths decide:
 | Worker hang | terminated at timeout + 5 s, temp files removed |
 
 ## What was not measured
+
+- The online service (no real account was available; only a local mock was used).
 
 - A genuinely low-end or memory-starved machine, a hard disk (HDD), Windows 10, battery operation, or
   a machine under sustained CPU load.
