@@ -28,7 +28,7 @@ own name pattern) is skipped, so copies are never compressed again. `--force` ov
 
 ## Install
 
-Pick one (all in `releases/`, with `SHA256SUMS.txt`):
+Download a Windows x64 build from [GitHub Releases](https://github.com/dipenparmar12/mediacompact/releases). Each release includes `SHA256SUMS.txt`.
 
 | File | What it is |
 |---|---|
@@ -293,6 +293,23 @@ The script regenerates the `releases\` directory with these files.
 | `mediacompact.exe` | Standalone command-line executable |
 | `MediaCompact-portable-x64.zip` | Portable bundle with both executables |
 | `SHA256SUMS.txt` | Checksums for the distribution files |
+
+### Publish a GitHub release
+
+Push a new version tag to run **Release Windows assets** in GitHub Actions. The tag must match
+the package versions in `Cargo.toml` and `installer/Cargo.toml`, with a `v` prefix. These commands
+publish the current `0.1.0` version once the workflow is on `main`.
+
+```powershell
+git push origin main
+git tag -a v0.1.0 -m "MediaCompact v0.1.0" main
+git push origin refs/tags/v0.1.0
+```
+
+Follow the build in [GitHub Actions](https://github.com/dipenparmar12/mediacompact/actions/workflows/release.yml).
+After the workflow succeeds, confirm the installer, both standalone executables, the portable ZIP,
+and checksums appear under **Assets** on the [release page](https://github.com/dipenparmar12/mediacompact/releases/tag/v0.1.0).
+For later releases, update both manifest versions and their lockfiles before tagging.
 
 Run `powershell -File .\scripts\build.ps1` for formatting checks, linting, tests, and a release
 build. If long paths cause linker error `LNK1104`, pass `-TargetDir C:\mc-target` to either script.
