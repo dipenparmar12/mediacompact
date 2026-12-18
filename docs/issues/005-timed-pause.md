@@ -10,8 +10,10 @@ Users often pause the app while they need full computer speed, such as during a 
 
 ## Current behaviour
 
-- The user can pause and resume the app from the tray menu.
+- The user can pause and resume the app from the tray menu, or with `mediacompact pause` / `mediacompact resume`. The tray tooltip shows `MediaCompact (paused)` while paused.
 - A pause has no set end time, and the app does not resume by itself.
+- The pause is held in memory only (`src/queue.rs`); it is not written to the config file, so a restart always starts unpaused.
+- Separately from the pause, Windows battery saver can hold processing when `resources.battery_saver` is set to `pause`, and `resources.pause_on_battery` can do the same on battery power. These are automatic conditions, not a user-chosen timed pause.
 
 ## Goals
 

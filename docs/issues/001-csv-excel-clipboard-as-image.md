@@ -10,9 +10,9 @@ Copying cells from a spreadsheet is a common way to share data with people and A
 
 ## Current behaviour
 
-- Copying cells from Excel or a CSV-based view can place several representations on the clipboard at once (plain text, table/HTML markup, and sometimes a picture rendering of the cells).
-- MediaCompact can pick the picture representation and replace the clipboard with a compressed image, so text and table structure are lost.
-- The user sees a picture where they expected cell data.
+- The clipboard watcher (`src/app/clipboard.rs`, `has_image_formats`) treats any copy that has a PNG, DIB or DIBV5 format as an image. Text formats are not inspected, so a copy that carries both text and a picture is handled as an image.
+- With the defaults (clipboard mode *Preserve*, *paste copied pictures as files* off) the clipboard is not changed. The clipboard is replaced when *Replace* mode is on, or when *paste as file* is on. In both cases a successful optimisation (and, with *paste as file*, a skipped one) publishes its result onto the clipboard, which removes the other formats of the copy.
+- Not yet confirmed on a real machine: which clipboard formats Excel (desktop and web) and CSV-based viewers put on the clipboard for a cell copy. The bug report says a picture is produced; whether the picture format is present in that case must be checked first.
 
 ## Goals
 

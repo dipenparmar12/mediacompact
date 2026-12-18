@@ -10,10 +10,11 @@ Batches can contain hundreds or thousands of images and take a long time. Withou
 
 ## Current behaviour
 
-- Work is queued and processed one item at a time in a separate worker.
-- The queue is limited in size, and repeated events for the same file are merged.
-- The user has no progress indicator for a batch and no list of what is running, done or waiting.
-- The user can pause the app as a whole, but cannot manage individual queued work.
+- Jobs go through a bounded queue (`src/queue.rs`, 32 entries by default, `resources.queue_limit`). Repeated events for the same file are merged, and a debounce of 1 second applies to folder events (`src/app/watcher.rs`).
+- Jobs run in worker processes; the default is one worker (`resources.workers` = 1). Settings lets the user choose a larger number (tested up to 2).
+- The queue's state is shown only as text: the tray tooltip says `MediaCompact (paused)` and the status line can say `Paused (N waiting)`. There is no progress bar, no count of completed or total items, and no list of running or finished items.
+- Items that are dropped because the queue is full are counted and the folder is flagged for a later rescan. The user cannot see or change the waiting list, and cannot remove or reorder items.
+- Pause and resume act on the whole app (tray menu, or `mediacompact pause` / `resume`). A running job finishes; nothing new starts while paused.
 
 ## Goals
 

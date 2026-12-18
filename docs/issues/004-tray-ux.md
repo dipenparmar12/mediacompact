@@ -10,9 +10,11 @@ MediaCompact runs in the background. Users only see it through the tray. If they
 
 ## Current behaviour
 
-- The tray icon menu offers actions such as pause/resume, compress folder and settings.
-- The app shows little status beyond the menu itself, and the user must open the settings or logs to understand recent activity.
-- There is no consistent status pattern for working, paused, waiting for resources, or needing attention.
+- The tray menu starts with a status line (for example `Status: Idle, watching 1 folder(s)`) and offers Compress File, Compress Folder, Copy Latest Optimized Image, Copy Latest File Path, Open Output Folder, Pause/Resume, Statistics, Settings and Exit (`src/app/tray.rs`).
+- The tray icon is one static icon (`src/app/icon.rs`). It does not change for working, paused, waiting or error states. The tooltip shows `MediaCompact` or `MediaCompact (paused)`.
+- The status line can show `Paused (N waiting)` while paused; it does not show progress for a running batch.
+- Balloon notifications exist but are off by default (`notifications`) and show at most one every 15 seconds.
+- Recent per-file results are not shown in the tray. The Statistics window shows totals; per-file detail is in the log files.
 
 ## Goals
 
