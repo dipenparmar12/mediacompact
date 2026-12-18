@@ -85,11 +85,13 @@ watches both the clipboard and your Screenshots folder. No keyboard hook is inst
 
 **Clipboard.** By default your clipboard is left alone and the smaller copy is kept in a cache (50 MB,
 24 hours). Press **Ctrl+Alt+Shift+C** (or use the menu) to put the latest optimized image, as a
-file *and* as PNG, on the clipboard. Settings can switch to **Replace**, which swaps the clipboard
-image for the compressed PNG, but only if you have not copied anything else in the meantime.
-Replace sets PNG data only, which browsers and AI chat apps read; some older programs cannot paste
-it. If an app re-encodes pasted images, attach the file instead (Copy Latest sets a file on the
-clipboard, which every attachment dialog accepts).
+file *and* as PNG, on the clipboard. To do this automatically, open **Settings → Clipboard and
+general** and enable **Automatically put smaller pictures on the clipboard as files (Ctrl+V)**.
+After compression finishes, use Ctrl+V to paste the optimized PNG file into File Explorer or another
+app that accepts pasted files. Apps that accept PNG clipboard data can paste it as an image.
+This option takes precedence over the clipboard mode. With the option off, **Replace** puts only
+PNG image data on the clipboard. Both automatic options apply only while the copied image is still
+on the clipboard.
 
 **Folders.** Each watched folder has its own rule: recursive or not, extensions, excluded folders
 (`node_modules`, `.git`, `build` and similar by default), size limits, mode, format, and where outputs
