@@ -34,7 +34,16 @@ fn main() {
         .and_then(|s| Format::parse(s))
         .unwrap_or(Format::SmallestCompatible);
     let bytes = std::fs::read(path).unwrap();
-    let write_to = args.get(4);
+    let write_to = args.get(4).filter(|s| s.as_str() != "-");
+    if let Some(m) = args
+        .get(5)
+        .and_then(|s| mediacompact::config::Mode::parse(s))
+    {
+        cfg.mode = m;
+    }
+    if let Some(r) = args.get(6).and_then(|s| s.parse().ok()) {
+        cfg.quality.reduction_percent = r;
+    }
     let before = peak_ws_mb();
     let t = Instant::now();
     let result = compression::compress(&bytes, &cfg);
@@ -55,12 +64,17 @@ fn main() {
         ),
     };
     println!(
-        "{{\"file\":{:?},\"status\":\"{status}\",\"format\":\"{fmt}\",\"in\":{},\"out\":{out},\"ms\":{ms:.0},\"peak_ws_mb\":{:.1},\"baseline_ws_mb\":{before:.1}}}",
+        "{{\"file\":{:?},\"status\":\"{status}\",\"format\":\"{fmt}\",\"in\":{},\"out\":{out},\"psnr\":{},\"ms\":{ms:.0},\"peak_ws_mb\":{:.1},\"baseline_ws_mb\":{before:.1}}}",
         std::path::Path::new(path)
             .file_name()
             .unwrap()
             .to_string_lossy(),
         bytes.len(),
+        result
+            .as_ref()
+            .ok()
+            .and_then(|c| c.psnr)
+            .map_or("null".to_string(), |p| format!("{p:.1}")),
         peak_ws_mb()
     );
 }
