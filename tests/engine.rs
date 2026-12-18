@@ -59,6 +59,36 @@ fn engine(name: &str, cfg: Config) -> (std::sync::Arc<Engine>, PathBuf) {
 }
 
 #[test]
+fn a_repeated_clipboard_image_reuses_its_output_or_rebuilds_it_if_missing() {
+    let mut config = cfg();
+    config.clipboard.paste_as_file = true;
+    let (engine, root) = engine("clipboard-repeat", config);
+    let bytes = png(600);
+    let capture = |seq| {
+        let path = root.join("in").join(format!("clip-{seq}.png"));
+        fs::write(&path, &bytes).unwrap();
+        let mut job = Job::new(path, Origin::Clipboard { seq }, Duration::ZERO);
+        let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+            panic!("clipboard job should finish");
+        };
+        report
+    };
+
+    let first = capture(1);
+    assert_eq!(first.status, "compressed", "{:?}", first.reason);
+    for seq in [2, 3] {
+        let reused = capture(seq);
+        assert_eq!(reused.status, "skipped");
+        assert_eq!(reused.output, first.output);
+    }
+    fs::remove_file(first.output.unwrap()).unwrap();
+    let rebuilt = capture(4);
+    assert_eq!(rebuilt.status, "compressed", "{:?}", rebuilt.reason);
+    assert!(Path::new(&rebuilt.output.unwrap()).is_file());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn second_run_dedups_by_identity_and_content_and_own_outputs_are_never_reprocessed() {
     let (e, root) = engine("dedup", cfg());
     let src = root.join("in").join("shot.png");

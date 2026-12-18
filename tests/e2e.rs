@@ -572,6 +572,52 @@ const MAKE_PNG_CLIPBOARD: &str = "Add-Type -AssemblyName System.Windows.Forms,Sy
     $d = New-Object System.Windows.Forms.DataObject; $d.SetData('PNG', $ms); [System.Windows.Forms.Clipboard]::SetDataObject($d, $true);";
 
 #[test]
+#[ignore = "overwrites the real clipboard"]
+fn clipboard_image_can_be_pasted_even_when_compression_is_skipped() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let saved_text = ps("Get-Clipboard -Raw");
+    let tray = Tray::start(
+        "clip-original-file",
+        serde_json::json!({
+            "folders": [], "eligibility": {"min_input_kb": 1024},
+            "resources": {"cpu_defer_percent": 100},
+            "clipboard": {"enabled": true, "paste_as_file": true},
+            "hotkeys": {"copy_latest": ""}
+        }),
+        &[],
+    );
+
+    // Keep the OLE owner alive and pumping messages so the PNG is rendered on demand.
+    let delayed = MAKE_PNG_CLIPBOARD.replace("$true", "$false");
+    ps(&format!(
+        "{delayed} $end = [DateTime]::UtcNow.AddSeconds(10); \
+         do {{ [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }} \
+         until ([DateTime]::UtcNow -ge $end -or [System.Windows.Forms.Clipboard]::ContainsFileDropList());"
+    ));
+    let mut pasted = PathBuf::new();
+    assert!(
+        wait(Duration::from_secs(10), || {
+            pasted = PathBuf::from(ps(
+                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::GetFileDropList() -join ';'",
+            ));
+            pasted.is_file()
+        }),
+        "the original clipboard picture is available as a file"
+    );
+    assert_eq!(pasted.extension().and_then(|ext| ext.to_str()), Some("png"));
+    assert!(fs::read(pasted).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(tray.status()["stats"]["compressed"], 0);
+
+    drop(tray);
+    if !saved_text.is_empty() {
+        ps(&format!(
+            "Set-Clipboard -Value '{}'",
+            saved_text.replace('\'', "''")
+        ));
+    }
+}
+
+#[test]
 #[ignore = "overwrites the real clipboard and sends a global hotkey"]
 fn png_clipboard_format_and_the_copy_latest_hotkey() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
