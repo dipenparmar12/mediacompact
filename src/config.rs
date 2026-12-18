@@ -346,7 +346,7 @@ pub enum ClipboardMode {
 pub struct Clipboard {
     pub enabled: bool,
     pub mode: ClipboardMode,
-    /// Publish successful clipboard optimizations as a file and PNG data.
+    /// Publish the optimized clipboard image or its original snapshot as a pasteable file.
     pub paste_as_file: bool,
     pub save_original: bool,
     pub cache_mb: u32,

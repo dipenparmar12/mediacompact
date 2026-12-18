@@ -6,7 +6,7 @@ use super::{App, win};
 use crate::queue::{Job, Origin};
 use crate::storage::{index, log};
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,6 +74,7 @@ fn read_global(h: HANDLE, max: usize, unreadable: &mut bool) -> Option<Vec<u8>> 
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if h.is_null() {
+        *unreadable = true;
         return None;
     }
     // SAFETY: the handle comes from GetClipboardData and stays valid while the clipboard is open;
@@ -85,6 +86,7 @@ fn read_global(h: HANDLE, max: usize, unreadable: &mut bool) -> Option<Vec<u8>> 
         }
         let p = GlobalLock(h);
         if p.is_null() {
+            *unreadable = true;
             return None;
         }
         let mut buf = vec![0u8; size];
@@ -131,6 +133,9 @@ fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
         _ => 0,
     };
     let offset = 14 + header + masks + table;
+    if header < 40 || offset >= 14 + dib.len() {
+        return None;
+    }
     let mut out = Vec::with_capacity(14 + dib.len());
     out.extend(b"BM");
     out.extend(((14 + dib.len()) as u32).to_le_bytes());
@@ -190,40 +195,41 @@ const READ_RETRY_MS: [u64; 4] = [50, 150, 400, 1000];
 
 /// What one pass over the open clipboard found.
 enum Grab {
-    Picture(Image),
+    Picture(Image, u32),
     Files(Vec<PathBuf>),
     /// Image data is advertised but not (fully) readable yet.
-    NotReady,
+    NotReady(u32),
     Nothing,
 }
 
-fn grab(hwnd: HWND, seq: u32, image: bool, max: usize) -> Option<Grab> {
+fn grab(hwnd: HWND, seq: u32, max: usize) -> Option<Grab> {
     let _open = Open::acquire(hwnd)?;
     // SAFETY: plain query. If another program changed the clipboard, abandon this capture.
     if unsafe { GetClipboardSequenceNumber() } != seq {
         return Some(Grab::Nothing);
     }
     let mut unreadable = false;
-    if image {
-        // SAFETY: clipboard is open; formats are checked for availability before each read.
-        unsafe {
-            if IsClipboardFormatAvailable(png_format()) != 0
-                && let Some(b) = read_global(GetClipboardData(png_format()), max, &mut unreadable)
+    // SAFETY: the clipboard is open, and each format is checked before reading. Reading a
+    // delayed format can itself advance the sequence number, so record it after the read.
+    unsafe {
+        let png = png_format();
+        if IsClipboardFormatAvailable(png) != 0
+            && let Some(b) = read_global(GetClipboardData(png), max, &mut unreadable)
+            && b.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            return Some(Grab::Picture(Image::Png(b), GetClipboardSequenceNumber()));
+        }
+        for fmt in [CF_DIBV5, CF_DIB] {
+            if IsClipboardFormatAvailable(fmt) != 0
+                && let Some(b) = read_global(GetClipboardData(fmt), max, &mut unreadable)
+                    .and_then(|d| dib_to_bmp(&d))
             {
-                return Some(Grab::Picture(Image::Png(b)));
-            }
-            for fmt in [CF_DIBV5, CF_DIB] {
-                if IsClipboardFormatAvailable(fmt) != 0
-                    && let Some(b) = read_global(GetClipboardData(fmt), max, &mut unreadable)
-                        .and_then(|d| dib_to_bmp(&d))
-                {
-                    return Some(Grab::Picture(Image::Bmp(b)));
-                }
+                return Some(Grab::Picture(Image::Bmp(b), GetClipboardSequenceNumber()));
             }
         }
-    }
-    if unreadable {
-        return Some(Grab::NotReady);
+        if unreadable {
+            return Some(Grab::NotReady(GetClipboardSequenceNumber()));
+        }
     }
     if has_files() {
         return Some(Grab::Files(read_file_list()));
@@ -231,7 +237,7 @@ fn grab(hwnd: HWND, seq: u32, image: bool, max: usize) -> Option<Grab> {
     Some(Grab::Nothing)
 }
 
-fn capture(app: &Arc<App>, seq: u32) {
+fn capture(app: &Arc<App>, mut seq: u32) {
     let cfg = app.engine.config();
     let max = cfg.eligibility.max_input_mb as usize * 1024 * 1024;
     let hwnd = app.hwnd() as HWND;
@@ -239,12 +245,15 @@ fn capture(app: &Arc<App>, seq: u32) {
     for pause in std::iter::once(0).chain(READ_RETRY_MS) {
         std::thread::sleep(Duration::from_millis(pause));
         // The clipboard is closed again before any heavy work happens.
-        match grab(hwnd, seq, true, max) {
+        match grab(hwnd, seq, max) {
             None => {
                 log::warn("clipboard busy: gave up after bounded retries");
                 return;
             }
-            Some(Grab::NotReady) => result = Grab::NotReady,
+            Some(Grab::NotReady(current)) => {
+                seq = current;
+                result = Grab::NotReady(current);
+            }
             Some(g) => {
                 result = g;
                 break;
@@ -252,9 +261,9 @@ fn capture(app: &Arc<App>, seq: u32) {
         }
     }
     let (picture, files) = match result {
-        Grab::Picture(p) => (Some(p), Vec::new()),
+        Grab::Picture(p, captured_seq) => (Some((p, captured_seq)), Vec::new()),
         Grab::Files(f) => (None, f),
-        Grab::NotReady => {
+        Grab::NotReady(_) => {
             log::warn("clipboard image never became readable; skipped");
             return;
         }
@@ -262,7 +271,7 @@ fn capture(app: &Arc<App>, seq: u32) {
     };
 
     let cache = app.engine.cache_dir();
-    if let Some(img) = picture {
+    if let Some((img, seq)) = picture {
         let (ext, bytes) = match &img {
             Image::Png(b) => ("png", b),
             Image::Bmp(b) => ("bmp", b),
@@ -273,10 +282,18 @@ fn capture(app: &Arc<App>, seq: u32) {
             &index::hash_bytes(bytes)[..8]
         );
         let path = cache.join(name);
-        if std::fs::create_dir_all(&cache).is_ok() && std::fs::write(&path, bytes).is_ok() {
-            app.engine.maintenance_light();
-            app.queue
-                .push(Job::new(path, Origin::Clipboard { seq }, Duration::ZERO));
+        app.engine.maintenance_light();
+        if std::fs::create_dir_all(&cache).is_ok()
+            && let Ok(mut snapshot) = File::options().write(true).create_new(true).open(&path)
+        {
+            let written = snapshot.write_all(bytes);
+            drop(snapshot);
+            if written.is_ok() {
+                app.queue
+                    .push(Job::new(path, Origin::Clipboard { seq }, Duration::ZERO));
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
     for f in files.into_iter().take(32) {
@@ -363,16 +380,21 @@ pub fn put_file(app: &App, file: &Path) -> Result<(), String> {
         .is_some_and(|e| e.eq_ignore_ascii_case("png")))
     .then(|| std::fs::read(file).ok())
     .flatten();
-    write_image(app, None, Some(file), png.as_deref(), None).map(|_| ())
+    let image = png.as_deref().map(|bytes| (png_format(), bytes));
+    write_image(app, None, Some(file), image, None).map(|_| ())
 }
 
 fn write_image(
     app: &App,
     expected_seq: Option<u32>,
     file: Option<&Path>,
-    png: Option<&[u8]>,
+    image: Option<(u32, &[u8])>,
     keep_open: Option<File>,
 ) -> Result<bool, String> {
+    let file = file
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let _open = Open::acquire(app.hwnd() as HWND).ok_or("clipboard is busy")?;
     let mut pasted_file = app.pasted_file.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the open clipboard cannot be changed by another program.
@@ -384,19 +406,21 @@ fn write_image(
             return Err("could not empty the clipboard".into());
         }
     }
-    let file_ok = file.is_none_or(|path| set(CF_HDROP, &drop_files(path)));
+    let file_ok = file
+        .as_deref()
+        .is_none_or(|path| set(CF_HDROP, &drop_files(path)));
     let effect_ok = file.is_none() || {
         // SAFETY: the Windows SDK constant is a NUL-terminated format name.
         let format = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
         format != 0 && set(format, &DROPEFFECT_COPY.to_le_bytes())
     };
-    let png_ok = png.is_none_or(|bytes| set(png_format(), bytes));
+    let image_ok = image.is_none_or(|(format, bytes)| set(format, bytes));
     // SAFETY: plain query.
     let seq = unsafe { GetClipboardSequenceNumber() };
     app.self_seq
         .store(seq, std::sync::atomic::Ordering::Relaxed);
     *pasted_file = keep_open.filter(|_| file_ok).map(|handle| (seq, handle));
-    if file_ok && effect_ok && png_ok {
+    if file_ok && effect_ok && image_ok {
         Ok(true)
     } else {
         Err("could not set clipboard data".into())
@@ -424,25 +448,41 @@ pub fn put_text(app: &App, text: &str) -> Result<(), String> {
     }
 }
 
-/// Publish the verified PNG if the clipboard still holds the captured image.
+/// Publish an optimized image or the original snapshot if the captured image is still current.
 pub fn replace_image(
     app: &App,
     expected_seq: u32,
-    png: &Path,
+    path: &Path,
     as_file: bool,
 ) -> Result<bool, String> {
     if !as_file {
-        let bytes = std::fs::read(png).map_err(|e| e.to_string())?;
-        return write_image(app, Some(expected_seq), None, Some(&bytes), None);
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        return write_image(
+            app,
+            Some(expected_seq),
+            None,
+            Some((png_format(), &bytes)),
+            None,
+        );
     }
 
     // Clipboard file drops reference the cache by path. Deny deletion until the clipboard changes.
     let mut file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(png)
+        .open(path)
         .map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    write_image(app, Some(expected_seq), Some(png), Some(&bytes), Some(file))
+    let image = if let Some(dib) = bytes.strip_prefix(b"BM").and_then(|bmp| bmp.get(12..)) {
+        let format = if dib.starts_with(&124u32.to_le_bytes()) {
+            CF_DIBV5
+        } else {
+            CF_DIB
+        };
+        (format, dib)
+    } else {
+        (png_format(), bytes.as_slice())
+    };
+    write_image(app, Some(expected_seq), Some(path), Some(image), Some(file))
 }

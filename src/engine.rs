@@ -326,7 +326,7 @@ impl Engine {
             };
             (
                 idx.is_own_output(&hash),
-                idx.by_hash(&hash, &fp).filter(|e| !redo(e)).map(already),
+                idx.by_hash(&hash, &fp).filter(|e| !redo(e)).cloned(),
             )
         };
         if own {
@@ -336,12 +336,19 @@ impl Engine {
                 Some(rec(&hash, None)),
             );
         }
-        if let Some(reason) = dup {
-            return self.finish(
-                job,
-                Report::with(&path, "skipped", reason),
-                Some(rec(&hash, None)),
-            );
+        if let Some(previous) = dup {
+            let mut report = Report::with(&path, "skipped", already(&previous));
+            if !is_clip || !cfg.clipboard.paste_as_file || previous.status != "compressed" {
+                return self.finish(job, report, Some(rec(&hash, None)));
+            }
+            // A fresh clipboard copy still needs its file published. Reuse the matching output
+            // when it is intact, or optimize again if the old cache file has gone away.
+            if let (Some(out), Some(expected)) = (&previous.out, &previous.out_hash)
+                && index::hash_file(Path::new(out)).is_ok_and(|actual| actual == *expected)
+            {
+                report.output = Some(out.clone());
+                return self.finish(job, report, None);
+            }
         }
 
         // Permanent output budget: pause new generation, never delete to make room.

@@ -398,7 +398,7 @@ fn build(hwnd: HWND, app: &Arc<App>) {
     b.check(
         L + 20,
         W - 20,
-        "Automatically put smaller pictures on the clipboard as files (Ctrl+V)",
+        "Paste copied pictures and screenshots as files (Ctrl+V)",
         ID_CLIP_PASTE_FILE,
         cfg.clipboard.paste_as_file,
     );

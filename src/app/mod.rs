@@ -240,19 +240,32 @@ pub fn summarize(reports: &[Report]) -> String {
 
 fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
     let cfg = app.engine.config();
+    let mut ready_as_file = false;
     if let Origin::Clipboard { seq } = job.origin {
-        if rep.status == "compressed"
-            && cfg.clipboard.enabled
-            && (cfg.clipboard.paste_as_file || cfg.clipboard.mode == config::ClipboardMode::Replace)
-            && let Some(out) = &rep.output
+        let as_file = cfg.clipboard.paste_as_file;
+        let mut keep_source = cfg.clipboard.save_original;
+        let output = rep.output.as_deref().map(Path::new);
+        let publish = match rep.status.as_str() {
+            "compressed" if as_file || cfg.clipboard.mode == config::ClipboardMode::Replace => {
+                output
+            }
+            "skipped" if as_file => output.or(Some(job.path.as_path())),
+            _ => None,
+        };
+        if cfg.clipboard.enabled
+            && let Some(path) = publish
         {
-            match clipboard::replace_image(app, seq, Path::new(out), cfg.clipboard.paste_as_file) {
-                Ok(true) => log::info("clipboard image replaced"),
+            match clipboard::replace_image(app, seq, path, as_file) {
+                Ok(true) => {
+                    log::info("clipboard image replaced");
+                    ready_as_file = as_file;
+                    keep_source |= path == job.path;
+                }
                 Ok(false) => log::info("clipboard changed meanwhile: not replaced"),
                 Err(e) => log::warn(&format!("clipboard replace failed: {e}")),
             }
         }
-        if !cfg.clipboard.save_original {
+        if !keep_source {
             let _ = std::fs::remove_file(&job.path);
         }
     }
@@ -265,13 +278,22 @@ fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
             app.notify(
                 "Image optimized",
                 &format!(
-                    "{name}: {} -> {} ({:.0}% smaller)",
+                    "{name}: {} -> {} ({:.0}% smaller){}",
                     win::human(rep.original_bytes.unwrap_or(0)),
                     win::human(rep.output_bytes.unwrap_or(0)),
-                    rep.saved_percent.unwrap_or(0.0)
+                    rep.saved_percent.unwrap_or(0.0),
+                    if ready_as_file {
+                        "\nPress Ctrl+V in a folder to paste the file."
+                    } else {
+                        ""
+                    },
                 ),
             );
         }
+        "skipped" if ready_as_file => app.notify(
+            "Clipboard image ready",
+            "Press Ctrl+V in a folder to paste the file.",
+        ),
         "error" | "deferred" => app.notify(
             "MediaCompact",
             rep.reason.as_deref().unwrap_or("a job failed"),
