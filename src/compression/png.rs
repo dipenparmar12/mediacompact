@@ -67,7 +67,15 @@ pub fn optimize(
             opts.palette_reduction = false;
             opts.grayscale_reduction = false;
         }
-        Mode::PixelLossless | Mode::AiOptimized => opts.strip = oxipng::StripChunks::Safe,
+        Mode::PixelLossless | Mode::AiOptimized | Mode::Reduced => {
+            opts.strip = oxipng::StripChunks::Safe
+        }
+    }
+    // libdeflate level 12 (near-optimal parsing) from Balanced up. Zopfli was measured too: it
+    // saved at most 2.5% for a hundred times the work, ignored the time limit and sometimes made
+    // files larger, so it is not used.
+    if effort != Effort::Eco {
+        opts.deflater = oxipng::Deflater::Libdeflater { compression: 12 };
     }
     oxipng::optimize_from_memory(input, &opts).map_err(|e| format!("PNG optimizer: {e}"))
 }

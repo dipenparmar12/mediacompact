@@ -52,12 +52,18 @@ pub fn decode_checked(
         )));
     }
     // Peak: decoded source + optimizer working copy + decoded candidate, plus encoded buffers.
+    // Reduced mode holds an RGBA copy, palette indices, a candidate decode and the optimizer's
+    // working set: measured at up to about 40 bytes per pixel, 32 used.
     let raw = match cfg.mode {
-        Mode::StrictLossless | Mode::AiOptimized => decoder.total_bytes(),
+        Mode::StrictLossless | Mode::AiOptimized | Mode::Reduced => decoder.total_bytes(),
         Mode::PixelLossless => decoder.total_bytes().max(pixels.saturating_mul(8)),
     };
-    let estimate = raw
-        .saturating_mul(3)
+    let body = if cfg.mode == Mode::Reduced {
+        pixels.saturating_mul(32)
+    } else {
+        raw.saturating_mul(3)
+    };
+    let estimate = body
         .saturating_add((bytes.len() as u64).saturating_mul(2))
         .saturating_add(HOST_ALLOWANCE);
     if estimate > budget {
@@ -73,7 +79,7 @@ pub fn decode_checked(
 
 pub fn fingerprint(img: &DynamicImage, mode: Mode) -> Fingerprint {
     let (color, pixels) = match mode {
-        Mode::StrictLossless | Mode::AiOptimized => {
+        Mode::StrictLossless | Mode::AiOptimized | Mode::Reduced => {
             (Some(img.color()), blake3::hash(img.as_bytes()))
         }
         Mode::PixelLossless => {

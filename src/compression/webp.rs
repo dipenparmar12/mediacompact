@@ -70,6 +70,32 @@ pub fn inspect(b: &[u8]) -> Result<Info, String> {
     }
 }
 
+/// Lossy encode of 8-bit RGBA pixels (RGB when `opaque`) at `quality` 0-100.
+pub fn encode_lossy(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    opaque: bool,
+    quality: f32,
+    effort: Effort,
+) -> Result<Vec<u8>, String> {
+    let mut cfg = webp::WebPConfig::new().map_err(|()| "libwebp config init failed")?;
+    cfg.lossless = 0;
+    cfg.quality = quality.clamp(0.0, 100.0);
+    cfg.method = effort.webp_method();
+    let out = if opaque {
+        let rgb: Vec<u8> = rgba
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        webp::Encoder::from_rgb(&rgb, width, height).encode_advanced(&cfg)
+    } else {
+        webp::Encoder::from_rgba(rgba, width, height).encode_advanced(&cfg)
+    };
+    out.map(|m| m.to_vec())
+        .map_err(|e| format!("WebP encode failed: {e:?}"))
+}
+
 /// Lossless encode of 8-bit RGB or RGBA. `exact` keeps colour values under transparent pixels.
 pub fn encode_lossless(img: &DynamicImage, effort: Effort) -> Result<Vec<u8>, String> {
     let mut cfg = webp::WebPConfig::new().map_err(|()| "libwebp config init failed")?;

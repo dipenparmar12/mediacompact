@@ -133,6 +133,85 @@ unsafe fn transcode(input: &[u8], progressive: bool) -> Result<Vec<u8>, String> 
     }
 }
 
+/// Encodes 8-bit RGB pixels as a JPEG at `quality` (1-100) with mozjpeg's defaults (progressive,
+/// trellis, optimized Huffman tables), and writes the given metadata segments (EXIF, ICC, ...).
+pub fn encode_lossy(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    markers: &[(u8, &[u8])],
+) -> Result<Vec<u8>, String> {
+    if rgb.len() != width as usize * height as usize * 3 {
+        return Err("pixel buffer has the wrong size".into());
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        encode(rgb, width, height, quality, markers)
+    }))
+    .unwrap_or_else(|p| {
+        Err(p
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_else(|| "JPEG library failure".into()))
+    })
+}
+
+/// SAFETY: single-threaded use of a libjpeg object created and destroyed inside this function.
+unsafe fn encode(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    markers: &[(u8, &[u8])],
+) -> Result<Vec<u8>, String> {
+    unsafe {
+        let mut err: jpeg_error_mgr = zeroed();
+        let err_ptr: *mut jpeg_error_mgr = jpeg_std_error(&mut err);
+        (*err_ptr).error_exit = Some(error_exit);
+        (*err_ptr).emit_message = Some(silent);
+        let mut c = Compress(Box::new(zeroed()));
+        c.0.common.err = err_ptr;
+        jpeg_CreateCompress(
+            &mut *c.0,
+            JPEG_LIB_VERSION,
+            size_of::<jpeg_compress_struct>(),
+        );
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: c_ulong = 0;
+        jpeg_mem_dest(&mut c.0, &mut out_ptr, &mut out_len);
+        c.0.image_width = width;
+        c.0.image_height = height;
+        c.0.input_components = 3;
+        c.0.in_color_space = J_COLOR_SPACE::JCS_RGB;
+        jpeg_set_defaults(&mut c.0);
+        jpeg_set_quality(&mut c.0, c_int::from(quality.clamp(1, 100)), 1);
+        jpeg_start_compress(&mut c.0, 1);
+        for (marker, data) in markers {
+            jpeg_write_marker(
+                &mut c.0,
+                c_int::from(*marker),
+                data.as_ptr(),
+                data.len() as std::ffi::c_uint,
+            );
+        }
+        let stride = width as usize * 3;
+        while c.0.next_scanline < height {
+            let row = rgb.as_ptr().add(c.0.next_scanline as usize * stride);
+            jpeg_write_scanlines(&mut c.0, &row, 1);
+        }
+        jpeg_finish_compress(&mut c.0);
+        let result = if out_ptr.is_null() {
+            Err("JPEG library produced no output".to_string())
+        } else {
+            Ok(std::slice::from_raw_parts(out_ptr, out_len as usize).to_vec())
+        };
+        if !out_ptr.is_null() {
+            free(out_ptr.cast());
+        }
+        result
+    }
+}
+
 /// Metadata segments (`APPn`, `COM`) before the first scan, as (marker, payload), in file order.
 /// JFIF and Adobe headers are excluded because the encoder regenerates them.
 pub fn metadata_segments(b: &[u8]) -> Result<Vec<(u8, &[u8])>, String> {

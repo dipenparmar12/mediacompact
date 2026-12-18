@@ -6,6 +6,8 @@
 
 pub mod jpeg;
 pub mod png;
+pub mod quant;
+pub mod reduced;
 pub mod verifier;
 pub mod webp;
 
@@ -46,6 +48,12 @@ pub struct Compressed {
     pub format: OutFormat,
     pub width: u32,
     pub height: u32,
+    /// Measured quality against the source for lossy results (dB); `None` for lossless output.
+    pub psnr: Option<f64>,
+    /// True when pixels were deliberately changed (reduced-quality and AI-optimized modes).
+    pub lossy: bool,
+    /// True when the online service produced the result.
+    pub external: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,6 +108,7 @@ fn bmp_has_colour_profile(bytes: &[u8]) -> bool {
 fn plan(kind: Kind, cfg: &Config) -> Result<Vec<OutFormat>, Reject> {
     use OutFormat::{Jpeg, Png, Webp};
     let list: Vec<OutFormat> = match (kind, cfg.format) {
+        (Kind::Jpeg, Format::Webp) if cfg.mode == Mode::Reduced => vec![Webp],
         (Kind::Jpeg, Format::Png | Format::Webp) => {
             return Err(Reject::Skipped(
                 "JPEG is only optimized as JPEG: lossless PNG/WebP would be larger".into(),
@@ -111,7 +120,11 @@ fn plan(kind: Kind, cfg: &Config) -> Result<Vec<OutFormat>, Reject> {
         (_, Format::SmallestCompatible) => vec![Png, Webp],
     };
     let mut list = list;
-    list.truncate(cfg.effort.max_candidates());
+    // Reduced mode always compares the palette and WebP methods: either may be the only one that
+    // can reach the quality floor, and Eco bounds the work per method instead.
+    if cfg.mode != Mode::Reduced {
+        list.truncate(cfg.effort.max_candidates());
+    }
     Ok(list)
 }
 
@@ -160,11 +173,12 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
         Kind::Webp => {
             let info = webp::inspect(input).map_err(Reject::Failed)?;
             match info.kind {
-                webp::Kind::Lossy => {
+                webp::Kind::Lossy if cfg.mode != Mode::Reduced => {
                     return Err(Reject::Skipped(
                         "lossy WebP cannot be improved losslessly".into(),
                     ));
                 }
+                webp::Kind::Lossy => {}
                 webp::Kind::Animated => {
                     return Err(Reject::Skipped(
                         "animated WebP: frame and timing verification is not implemented".into(),
@@ -184,6 +198,41 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
     let img = verifier::decode_checked(input, image_format(kind), cfg)?;
     if cfg.mode == Mode::AiOptimized {
         return compress_ai(img, len, cfg);
+    }
+    if cfg.mode == Mode::Reduced {
+        return match reduced::compress_reduced(img, kind, input, len, cfg, &formats)? {
+            Some(c) => {
+                // Never return something bigger than the lossless result: when the lossy saving is
+                // modest, compare with it (UI screenshots with few colours often win losslessly).
+                let c = if (c.data.len() as u64) * 5 > len {
+                    let mut lossless = cfg.clone();
+                    lossless.mode = Mode::PixelLossless;
+                    match compress_inner(input, &lossless) {
+                        Ok(l) if l.data.len() < c.data.len() => l,
+                        _ => c,
+                    }
+                } else {
+                    c
+                };
+                let min_saved = (len * u64::from(e.min_savings_percent))
+                    .div_ceil(100)
+                    .max(u64::from(e.min_savings_kb) * 1024);
+                let saved = len.saturating_sub(c.data.len() as u64);
+                if saved < min_saved {
+                    return Err(Reject::Skipped(format!(
+                        "savings of {saved} bytes are below the minimum of {min_saved} bytes"
+                    )));
+                }
+                Ok(c)
+            }
+            // Nothing reached the quality floor with fewer bytes: keep the user's pixels and
+            // fall back to the best lossless result.
+            None => {
+                let mut lossless = cfg.clone();
+                lossless.mode = Mode::PixelLossless;
+                compress_inner(input, &lossless)
+            }
+        };
     }
     let source = verifier::fingerprint(&img, cfg.mode);
     let timeout = Duration::from_secs(u64::from(cfg.resources.timeout_seconds));
@@ -254,6 +303,9 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
         format,
         width: source.width,
         height: source.height,
+        psnr: None,
+        lossy: false,
+        external: false,
     })
 }
 
@@ -303,6 +355,9 @@ fn compress_ai(img: DynamicImage, len: u64, cfg: &Config) -> Result<Compressed, 
         format: OutFormat::Png,
         width: nw,
         height: nh,
+        psnr: None,
+        lossy: true,
+        external: false,
     })
 }
 
