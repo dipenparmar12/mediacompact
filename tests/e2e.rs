@@ -229,24 +229,37 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn the_pipe_is_restricted_to_the_current_user() {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-        SE_KERNEL_OBJECT,
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{
+        GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
     };
-    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+        GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            // SAFETY: GetSecurityInfo allocated this descriptor with LocalAlloc.
+            unsafe { LocalFree(self.0) };
+        }
+    }
 
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!("mediacompact-e2e-p-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let tray = Tray::start("pipe", rule_config(&root, serde_json::json!({})), &[]);
     let name: Vec<u16> = mediacompact::ipc::pipe_name();
-    // SAFETY: read-only inspection of the pipe's security descriptor.
-    let sddl = unsafe {
+    // SAFETY: the handles and descriptor remain alive while reading their associated buffers.
+    unsafe {
         let h = CreateFileW(
             name.as_ptr(),
-            0xC000_0000,
+            GENERIC_READ | GENERIC_WRITE,
             0,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -254,47 +267,70 @@ fn the_pipe_is_restricted_to_the_current_user() {
             std::ptr::null_mut(),
         );
         assert_ne!(h, INVALID_HANDLE_VALUE);
+        let pipe = OwnedHandle::from_raw_handle(h);
         let mut sd = std::ptr::null_mut();
+        let mut dacl = std::ptr::null_mut();
         assert_eq!(
             GetSecurityInfo(
-                h,
+                pipe.as_raw_handle(),
                 SE_KERNEL_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                &mut dacl,
                 std::ptr::null_mut(),
                 &mut sd
             ),
             0
         );
-        let mut s: *mut u16 = std::ptr::null_mut();
+        let _descriptor = SecurityDescriptor(sd);
+        assert!(!dacl.is_null(), "pipe must have a DACL");
+        assert_eq!(
+            (*dacl).AceCount,
+            1,
+            "pipe must grant access to exactly one trustee"
+        );
+        let mut ace = std::ptr::null_mut();
+        assert_ne!(GetAce(dacl, 0, &mut ace), 0);
+        assert_eq!(
+            u32::from((*ace.cast::<ACE_HEADER>()).AceType),
+            ACCESS_ALLOWED_ACE_TYPE
+        );
+        let trustee = (&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast();
+
+        let mut token = std::ptr::null_mut();
         assert_ne!(
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd,
-                SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut s,
-                std::ptr::null_mut()
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+            0
+        );
+        let token = OwnedHandle::from_raw_handle(token);
+        let mut bytes = 0;
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes,
+        );
+        assert!(bytes as usize >= size_of::<TOKEN_USER>());
+        let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        assert_ne!(
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                bytes,
+                &mut bytes
             ),
             0
         );
-        let n = (0..).take_while(|&i| *s.add(i) != 0).count();
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
-        LocalFree(s.cast());
-        LocalFree(sd);
-        CloseHandle(h);
-        text
-    };
-    eprintln!("pipe DACL: {sddl}");
-    let aces = sddl.matches("(A;").count() + sddl.matches("(D;").count();
-    assert_eq!(aces, 1, "exactly one access-control entry: {sddl}");
-    assert!(
-        sddl.contains("S-1-5-21") || sddl.contains("S-1-12-1") || sddl.contains("S-1-5-"),
-        "granted to a user SID: {sddl}"
-    );
-    for broad in [";;;WD)", ";;;BU)", ";;;AU)", ";;;AN)", ";;;BA)", ";;;SY)"] {
-        assert!(!sddl.contains(broad), "must not be open to {broad}: {sddl}");
+        let user = (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        // Windows can render well-known trustees as aliases such as LA in SDDL.
+        assert_ne!(
+            EqualSid(trustee, user),
+            0,
+            "pipe must grant access to the current user SID"
+        );
     }
     drop(tray);
     let _ = fs::remove_dir_all(root);
@@ -964,8 +1000,7 @@ mod ui {
             return false;
         };
         // SAFETY: BM_CLICK to a button of one of our own dialogs.
-        unsafe { PostMessageW(b, 0x00F5, 0, 0) };
-        true
+        unsafe { PostMessageW(b, 0x00F5, 0, 0) != 0 }
     }
 
     /// Waits for a message box titled `title`, presses the button chosen by the first matching
@@ -977,13 +1012,25 @@ mod ui {
         rules: &[(&str, &str)],
         default: &str,
     ) -> Option<String> {
-        let dlg = wait_for(limit, || find_window(pid, None, Some(title)))?;
-        let text = dialog_text(dlg);
-        let button = rules
-            .iter()
-            .find(|(s, _)| text.contains(s))
-            .map_or(default, |(_, b)| b);
-        click_button(dlg, button).then_some(text)
+        let mut answer = None;
+        super::wait(limit, || {
+            let dlg = find_window(pid, None, Some(title));
+            if dlg.is_null() {
+                return false;
+            }
+            // The window can be discovered before Windows creates its text and buttons.
+            let text = dialog_text(dlg);
+            if text.is_empty() {
+                return false;
+            }
+            let button = rules
+                .iter()
+                .find(|(s, _)| text.contains(s))
+                .map_or(default, |(_, b)| b);
+            answer = click_button(dlg, button).then_some(text);
+            answer.is_some()
+        });
+        answer
     }
 
     pub fn has_control(h: HWND, id: i32) -> bool {
@@ -1046,8 +1093,10 @@ fn first_run_wizard_asks_three_questions_and_writes_the_answers() {
         "OK",
     );
     assert!(
-        welcome.is_some_and(|t| t.contains("never changed or deleted")),
-        "welcome text"
+        welcome
+            .as_deref()
+            .is_some_and(|t| t.contains("never changed or deleted")),
+        "welcome text: {welcome:?}"
     );
     // Screenshots folder: No. Clipboard: Yes. Start with Windows: No.
     let rules = [
