@@ -10,6 +10,9 @@ mid-range laptop, **not** the low-end or RAM-constrained machine the product tar
 tight limits was therefore tested by lowering the limits (below) rather than by starving real hardware.
 Windows 10 was not tested.
 
+These figures are the recorded results. The documentation review of 2026-12-18 did not re-run the
+benchmarks; the raw data in `benchmarks/results/` is the source for any number here.
+
 ## Against the PRD budgets
 
 | Budget (PRD section 3) | Target | Measured | Verdict |

@@ -115,6 +115,10 @@ moves into `Screenshots\Original`. MediaCompact skips the archive when watching 
 when subfolders are included. The move applies after a verified copy is saved for a watched file.
 If the archive already has that name, the incoming original gets a numbered name.
 
+MediaCompact never deletes an original. There is no option to delete originals; the only deletion is
+the folder rule's `retention_days`, which removes generated copies that the app wrote and that are
+still unchanged.
+
 ### Command line
 
 ```powershell
@@ -167,7 +171,8 @@ built.
 ## Safety and limits
 
 - Output goes to a temporary file in the destination folder, is verified, then published with a
-  hard link that cannot overwrite anything. Name clashes become `name_compressed (1).png`.
+  hard link that cannot overwrite anything (on a file system without hard links, an exclusive
+  create is used instead; it still never overwrites). Name clashes become `name_compressed (1).png`.
 - Size and modification time of the source are checked before reading, after reading, and again
   before publishing.
 - Work happens in a separate worker process inside a Windows Job Object: memory limit, optional
@@ -191,7 +196,8 @@ answer is used only if it is smaller than the local result and still above the q
 has the same dimensions; otherwise the local result is used. A failing, slow or refusing service
 never fails a job.
 
-- **TinyPNG** is built in (enter your API key; about 500 free compressions a month). Any other
+- **TinyPNG** is built in (enter your API key). The app's default monthly cap is 500 uploads; check
+  TinyPNG's own quota, which this document does not verify. Any other
   service can be configured: address, how the key is sent (Basic, Bearer, a header, none) and how the
   result comes back (a `Location` header, a JSON field, or the image itself). The integration was
   tested against a local imitation of the TinyPNG protocol, **not** against the real service.
@@ -228,7 +234,8 @@ atomic. Example folder rule:
 ```
 
 Template tokens: `{name} {suffix} {ext} {format} {saved_percent}`. Destinations: `same`, `dedicated`,
-`subdir`, `mirrored`. The full default configuration is in [docs/PRD.md](docs/PRD.md) section 6.
+`subdir`, `mirrored`. Every key and its default is listed in [docs/CONFIGURATION.md](docs/CONFIGURATION.md). The example
+in [docs/PRD.md](docs/PRD.md) section 6 is partial.
 
 ## Known limitations
 
@@ -298,7 +305,8 @@ The script regenerates the `releases\` directory with these files.
 
 Push a new version tag to run **Release Windows assets** in GitHub Actions. The tag must match
 the package versions in `Cargo.toml` and `installer/Cargo.toml`, with a `v` prefix. These commands
-publish the current `0.1.0` version once the workflow is on `main`.
+publish the current `0.1.0` version once the workflow is on `main`. The tag `v0.1.0` already exists in
+the local repository (`git tag -l`); if it is already on `origin`, do not create it again.
 
 ```powershell
 git push origin main

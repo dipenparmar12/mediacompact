@@ -21,7 +21,7 @@ Every key is optional. Omit a key to get its default. Defaults below are from `s
 | `format` | `"smallest_compatible"` | `smallest_compatible` \| `png` \| `webp` \| `original` |
 | `suffix` | `"_compressed"` | added to output names. AI mode always uses `_ai_optimized` |
 | `template` | `"{name}{suffix}.{ext}"` | tokens `{name} {suffix} {ext} {format} {saved_percent}` |
-| `notifications` | `false` | |
+| `notifications` | `false` | tray balloon notifications; at most one every 15 seconds (`src/app/mod.rs`) |
 | `quality.reduction_percent` | `10` | reduced mode: 1-90. The result must stay above `14 + 0.3 x (100 - n)` dB PSNR, else the lossless result is used. Outputs use `_reduced`. Needs about 32 bytes of memory per pixel: raise `resources.memory_mb` for 4K |
 | `ai.max_edge` | `1568` | AI mode: longer side is reduced to this many pixels, never enlarged |
 | `hotkeys.copy_latest` | `"ctrl+alt+shift+c"` | needs at least one modifier and one key; `""` disables it |
@@ -34,20 +34,21 @@ CLI spellings are shorter: `--mode strict|pixel|reduced|ai`, `--reduction 1-90` 
 |---|---|---|
 | `enabled` | `true` | watch the clipboard for images |
 | `mode` | `"preserve"` | `preserve`: leave the clipboard alone, keep the copy in the cache. `replace`: swap in the verified PNG, only if nothing else was copied meanwhile. `smart_copy`: leave it alone; the hotkey or menu puts the latest file on it |
-| `save_original` | `false` | |
+| `paste_as_file` | `false` | after a successful optimisation (or a skipped one), publish the picture on the clipboard as a file (Ctrl+V pastes a file). Needed for the file route in *Copy Latest* and the Settings checkbox *Paste copied pictures and screenshots as files* |
+| `save_original` | `false` | keep the original of a copied picture in the cache for a while (Settings: *Keep the original of a copied picture for a while*) |
 | `cache_mb` | `50` | clipboard cache size cap |
 | `retention_hours` | `24` | clipboard cache age cap |
 
 ## `external` (optional online service)
 
-Off by default. Used only when `enabled` and `consent` are true **and** the mode is `reduced`. The Settings window sets `consent` after showing the upload notice.
+Off by default. Used only when `enabled` and `consent` are true **and** the mode is `reduced`. The Settings window sets `consent` after showing the upload notice. Plain `http://` is accepted only for `localhost`, `127.0.0.1` and `::1` (used by the tests); everything else must be `https://`.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | |
 | `consent` | `false` | must be `true` when enabled |
 | `preset` | `"tinypng"` | `tinypng` \| `custom` |
-| `url` | `https://api.tinify.com/shrink` | `https`, or `http` only for localhost |
+| `url` | `https://api.tinify.com/shrink` | `https`, or `http` only for `localhost`, `127.0.0.1`, `::1` |
 | `auth` / `auth_header` | `basic` / `""` | `basic` (user `api`) \| `bearer` \| `header` (name in `auth_header`) \| `none` |
 | `response` / `json_path` | `location` / `output.url` | `location` header \| `json_url` field \| `binary` body |
 | `api_key_protected` | `""` | key encrypted with Windows DPAPI (set by Settings) |
