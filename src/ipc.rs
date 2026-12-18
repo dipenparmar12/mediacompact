@@ -9,6 +9,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PIPE_BUSY, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, LocalFree,
@@ -227,6 +228,12 @@ pub fn call(req: &Req) -> Result<Resp, CallError> {
                 break;
             }
             match GetLastError() {
+                // A fast request can close the previous instance before the listener opens
+                // the next one. Retry opening the pipe before reporting that the tray is down.
+                ERROR_FILE_NOT_FOUND if tries < 3 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(30));
+                }
                 ERROR_FILE_NOT_FOUND => return Err(CallError::NoInstance),
                 ERROR_PIPE_BUSY if tries < 3 => {
                     tries += 1;
