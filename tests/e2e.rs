@@ -441,13 +441,27 @@ fn cache_outputs(dir: &Path) -> Vec<PathBuf> {
 #[test]
 #[ignore = "overwrites the real clipboard"]
 fn clipboard_images_are_captured_text_is_ignored_and_a_newer_clipboard_is_never_overwritten() {
+    check_clipboard_replacement(false);
+}
+
+#[test]
+#[ignore = "overwrites the real clipboard"]
+fn clipboard_image_can_be_pasted_as_the_optimized_file() {
+    check_clipboard_replacement(true);
+}
+
+fn check_clipboard_replacement(paste_as_file: bool) {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let saved_text = ps("Get-Clipboard -Raw");
     let root = std::env::temp_dir().join(format!("mediacompact-e2e-c-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let cfg = serde_json::json!({
         "folders": [], "eligibility": {"min_input_kb": 0, "min_savings_kb": 0}, "resources": {"cpu_defer_percent": 100},
-        "clipboard": {"enabled": true, "mode": "replace"}, "hotkeys": {"copy_latest": ""}
+        "clipboard": {
+            "enabled": true,
+            "mode": if paste_as_file { "preserve" } else { "replace" },
+            "paste_as_file": paste_as_file,
+        }, "hotkeys": {"copy_latest": ""}
     });
     // Slow every worker by 2 s so the clipboard can change while a job is running.
     let tray = Tray::start(
@@ -483,7 +497,18 @@ fn clipboard_images_are_captured_text_is_ignored_and_a_newer_clipboard_is_never_
     let formats = ps(
         "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::GetDataObject().GetFormats() -join ','",
     );
-    eprintln!("clipboard formats after replace: {formats}");
+    assert_eq!(formats.contains("FileDrop"), paste_as_file, "{formats}");
+    assert_eq!(
+        formats.contains("Preferred DropEffect"),
+        paste_as_file,
+        "{formats}"
+    );
+    if paste_as_file {
+        let pasted = ps(
+            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::GetFileDropList() -join ';'",
+        );
+        assert_eq!(PathBuf::from(pasted), cache_outputs(&tray.dir).remove(0));
+    }
     let n_before = cache_outputs(&tray.dir).len();
     std::thread::sleep(Duration::from_secs(4));
     assert_eq!(
@@ -910,9 +935,9 @@ mod ui {
         unsafe { SendMessageW(GetDlgItem(h, id), 0x000C, 0, wide(text).as_ptr() as isize) };
     }
 
-    pub fn send(h: HWND, id: i32, msg: u32, wp: usize, lp: isize) {
+    pub fn send(h: HWND, id: i32, msg: u32, wp: usize, lp: isize) -> isize {
         // SAFETY: plain message to a control of the settings window.
-        unsafe { SendMessageW(GetDlgItem(h, id), msg, wp, lp) };
+        unsafe { SendMessageW(GetDlgItem(h, id), msg, wp, lp) }
     }
 
     /// Clicks a button of the settings window by control id.
@@ -1052,6 +1077,8 @@ fn settings_window_saves_valid_values_and_rejects_invalid_ones_without_touching_
     ui::set_text(win, 122, "16");
     ui::set_text(win, 125, "80");
     ui::send(win, 114, 0xF1, 1, 0); // notifications checkbox
+    assert_eq!(ui::send(win, 115, 0xF0, 0, 0), 0); // paste-as-file defaults to off
+    ui::send(win, 115, 0xF1, 1, 0); // paste-as-file checkbox
     ui::press(win, 1);
     assert!(
         wait(Duration::from_secs(5), || ui::find_class(
@@ -1067,6 +1094,7 @@ fn settings_window_saves_valid_values_and_rejects_invalid_ones_without_touching_
     assert_eq!(saved["resources"]["workers"], 2);
     assert_eq!(saved["resources"]["queue_limit"], 16);
     assert_eq!(saved["clipboard"]["cache_mb"], 80);
+    assert_eq!(saved["clipboard"]["paste_as_file"], true);
     assert_eq!(saved["notifications"], true);
     assert_eq!(
         saved["folders"][0]["recursive"], true,
