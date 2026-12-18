@@ -3,7 +3,7 @@
 
 use crate::config::{Config, FolderRule};
 use crate::queue::{Job, Origin, Push, Queue};
-use crate::storage::{log, output};
+use crate::storage::{archive, log, output};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,6 +72,13 @@ pub fn start(cfg: &Config, queue: &Arc<Queue>, known: KnownFn) -> Watchers {
     let mut out = Watchers::default();
     for (i, rule) in enabled.iter().enumerate() {
         let root = Path::new(&rule.path);
+        if archive::contains(root) {
+            log::info(&format!(
+                "watch skipped for Original archive: {}",
+                rule.path
+            ));
+            continue;
+        }
         if !root.is_dir() {
             log::warn(&format!("watch skipped, folder missing: {}", rule.path));
             continue;
@@ -186,7 +193,7 @@ fn watch_loop(handle: HANDLE, rule: &FolderRule, ctx: &Ctx) {
 
 /// Decides whether a file event is worth a job. Cheap checks only: it runs on the watcher thread.
 fn consider(ctx: &Ctx, rule: &FolderRule, path: &Path) {
-    if !rule.extension_allowed(path) || rule.in_excluded_dir(path) {
+    if !rule.extension_allowed(path) || rule.in_excluded_dir(path) || archive::contains(path) {
         return;
     }
     // Names that say "already compressed" are never queued (the engine checks again).

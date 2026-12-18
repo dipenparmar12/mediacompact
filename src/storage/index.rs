@@ -292,8 +292,12 @@ impl Index {
 
 /// Streams a file through BLAKE3 with a bounded buffer; returns 32 hex chars.
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
+    hash_reader(std::fs::File::open(path)?)
+}
+
+pub(crate) fn hash_reader(reader: impl std::io::Read) -> std::io::Result<String> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(std::fs::File::open(path)?)?;
+    hasher.update_reader(reader)?;
     Ok(hasher.finalize().to_hex()[..32].to_string())
 }
 

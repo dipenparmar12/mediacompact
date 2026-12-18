@@ -275,10 +275,14 @@ fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let warning = rep
+                .reason
+                .as_ref()
+                .map_or_else(String::new, |reason| format!("\n{reason}"));
             app.notify(
                 "Image optimized",
                 &format!(
-                    "{name}: {} -> {} ({:.0}% smaller){}",
+                    "{name}: {} -> {} ({:.0}% smaller){}{warning}",
                     win::human(rep.original_bytes.unwrap_or(0)),
                     win::human(rep.output_bytes.unwrap_or(0)),
                     rep.saved_percent.unwrap_or(0.0),

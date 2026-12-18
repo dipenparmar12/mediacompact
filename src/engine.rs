@@ -235,10 +235,11 @@ impl Engine {
         // Cheap, local checks first. Every outcome is remembered, so a rescan always makes progress.
         let early: Option<String> = if output::is_reparse_or_symlink(&meta) {
             Some("symbolic links and reparse points are not followed".into())
-        } else if rule
-            .as_ref()
-            .is_some_and(|r| !r.extension_allowed(&path) || r.in_excluded_dir(&path))
-        {
+        } else if rule.as_ref().is_some_and(|r| {
+            !r.extension_allowed(&path)
+                || r.in_excluded_dir(&path)
+                || crate::storage::archive::contains(&path)
+        }) {
             Some("excluded by folder rule".into())
         } else if !is_clip && Self::in_output_dir(&base, &path) {
             Some("inside an output folder".into())
@@ -370,7 +371,7 @@ impl Engine {
                 log::info("online service monthly limit reached: using local compression only");
             }
         }
-        let report = {
+        let mut report = {
             let _slot = self.acquire();
             worker::run(
                 &Request {
@@ -383,6 +384,32 @@ impl Engine {
                 &self.registry,
             )
         };
+        if report.verified
+            && report.status == "compressed"
+            && !ov.dry_run
+            && rule.as_ref().is_some_and(|rule| rule.archive_original)
+            && let (Some(source_hash), Some(out), Some(out_hash)) =
+                (&report.source_hash, &report.output, &report.output_hash)
+        {
+            match crate::storage::archive::move_verified(
+                &path,
+                source_hash,
+                Path::new(out),
+                out_hash,
+            ) {
+                Ok(archived) => log::info(&format!(
+                    "original archived: {} -> {}",
+                    path.display(),
+                    archived.display()
+                )),
+                Err(e) => {
+                    let warning =
+                        format!("Original kept in place. Could not move it to Original: {e}");
+                    log::warn(&format!("{}: {warning}", path.display()));
+                    report.reason = Some(warning);
+                }
+            }
+        }
         let keep_days = rule.as_ref().and_then(|r| r.retention_days);
         self.finish(job, report, (!ov.dry_run).then(|| rec(&hash, keep_days)))
     }
@@ -702,6 +729,9 @@ fn is_transient_skip(r: &Report) -> bool {
 
 /// Walks a rule's folder (respecting recursion, extension and excluded-directory settings).
 pub fn scan(rule: &crate::config::FolderRule, dir: &Path, out: &mut Vec<PathBuf>) {
+    if crate::storage::archive::contains(dir) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };

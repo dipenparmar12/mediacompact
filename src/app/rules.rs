@@ -39,9 +39,10 @@ pub const ID_MIN_KB: i32 = 313;
 pub const ID_KEEP_DAYS: i32 = 314;
 pub const ID_SKIP_DIRS: i32 = 315;
 pub const ID_PATH: i32 = 316;
+pub const ID_ARCHIVE_ORIGINAL: i32 = 317;
 
 const CLIENT_W: i32 = 560;
-const CLIENT_H: i32 = 452;
+const CLIENT_H: i32 = 482;
 const CB_SELCHANGE: usize = 1;
 
 static DONE: AtomicBool = AtomicBool::new(false);
@@ -257,6 +258,14 @@ fn build(dlg: HWND, font: windows_sys::Win32::Graphics::Gdi::HFONT, dpi: u32, r:
     b.y += 30;
     b.label_at(16, 200, "Ignore sub-folders named");
     b.edit(230, 310, &r.exclude_dirs.join(", "), ID_SKIP_DIRS, false, 0);
+    b.y += 30;
+    b.check(
+        16,
+        525,
+        "After saving a copy, move the original to an ignored Original subfolder",
+        ID_ARCHIVE_ORIGINAL,
+        r.archive_original,
+    );
     b.y += 44;
     b.button(340, 90, "OK", IDOK, true);
     b.button(440, 100, "Cancel", IDCANCEL, false);
@@ -279,6 +288,7 @@ fn collect(dlg: HWND) -> Result<FolderRule, String> {
         .ok_or("no folder")?;
     r.enabled = ui::checked(dlg, ID_ENABLED);
     r.recursive = ui::checked(dlg, ID_RECURSIVE);
+    r.archive_original = ui::checked(dlg, ID_ARCHIVE_ORIGINAL);
     // Known types follow the checkboxes; unusual extensions the user added by hand are kept.
     let known = ["png", "bmp", "jpg", "jpeg", "webp"];
     let mut ext: Vec<String> = r

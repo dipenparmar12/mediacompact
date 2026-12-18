@@ -444,6 +444,8 @@ fn default_exclude_dirs() -> Vec<String> {
     .into()
 }
 
+pub const ORIGINAL_DIR: &str = "Original";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FolderRule {
@@ -470,6 +472,8 @@ pub struct FolderRule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<Format>,
     pub destination: Destination,
+    /// Move a source to an Original subfolder after its verified copy is saved.
+    pub archive_original: bool,
     /// File name template, e.g. `{name}_compressed.{ext}`. Empty uses the global one.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub template: String,
@@ -496,6 +500,7 @@ impl Default for FolderRule {
             mode: None,
             format: None,
             destination: Destination::Same,
+            archive_original: false,
             template: String::new(),
             retention_days: None,
         }
@@ -531,9 +536,11 @@ impl FolderRule {
         rel.parent().is_some_and(|dirs| {
             dirs.components().any(|c| {
                 let name = c.as_os_str().to_string_lossy();
-                self.exclude_dirs
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(&name))
+                (self.archive_original && name.eq_ignore_ascii_case(ORIGINAL_DIR))
+                    || self
+                        .exclude_dirs
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(&name))
             })
         })
     }
@@ -814,6 +821,11 @@ impl Config {
                 validate_template(&f.template).map_err(|e| at(&e))?;
             }
             match &f.destination {
+                Destination::Subdir { name }
+                    if f.archive_original && name.eq_ignore_ascii_case(ORIGINAL_DIR) =>
+                {
+                    return Err(at("Save copies outside the Original archive folder"));
+                }
                 Destination::Subdir { name } => validate_suffix(name).map_err(|e| at(&e))?,
                 Destination::Dedicated { path } | Destination::Mirrored { path }
                     if path.trim().is_empty() =>

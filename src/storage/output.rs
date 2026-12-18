@@ -177,7 +177,7 @@ impl Drop for TempFile {
     }
 }
 
-fn numbered(name: &str, n: u32) -> String {
+pub(super) fn numbered(name: &str, n: u32) -> String {
     if n == 0 {
         return name.to_string();
     }
