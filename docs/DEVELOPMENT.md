@@ -55,8 +55,9 @@ powershell -File scripts\licenses.ps1         # refresh THIRD_PARTY_LICENSES.md
    JSON (section 6).
 4. New file format: only after verification tests exist for it (PRD milestone 5). Unverifiable formats
    (GIF, APNG) are skipped, not best-effort.
-5. No network code, telemetry or new dependencies without a strong reason; the dependency tree is
-   audited (`cargo audit`) and has no networking crates.
+5. No telemetry or new dependencies without a strong reason; the dependency tree is audited
+   (`cargo audit`) and has no networking crates. The only network code is `src/external.rs`
+   (OS WinHTTP), used only when the user enables the online service.
 6. Run `scripts\build.ps1` before pushing. CI (`.github/workflows/ci.yml`) runs the same steps.
 
 ## Release checklist

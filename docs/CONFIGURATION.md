@@ -2,7 +2,7 @@
 
 Source of truth: `src/config.rs` (every struct uses `deny_unknown_fields`, so a misspelled key is an
 error, never ignored). Everyday options are in the Settings window; folder rules are edited in the
-file (tray menu, *Settings, Edit rules file...*). Check a file with `mediacompact config validate`.
+Settings window (*Folders* tab, *Folder settings...*) or, for experts, in the file (*Edit settings file...*). Check a file with `mediacompact config validate`.
 
 **File:** `%LOCALAPPDATA%\MediaCompact\config.json`, or `data\config.json` beside the program when
 `portable.txt` exists. Only `schema_version` 1 exists; any other value is refused. A UTF-8 BOM is
@@ -17,15 +17,16 @@ Every key is optional. Omit a key to get its default. Defaults below are from `s
 | `schema_version` | `1` | must be `1` |
 | `startup` | `false` | start with Windows (writes `HKCU\...\Run\MediaCompact`) |
 | `effort` | `"eco"` | `eco` \| `balanced` \| `maximum`. Eco tries one format; the others compare PNG and WebP |
-| `mode` | `"strict_lossless"` | `strict_lossless` \| `pixel_lossless` \| `ai_optimized` (**not lossless**) |
+| `mode` | `"strict_lossless"` | `strict_lossless` \| `pixel_lossless` \| `reduced` (**lossy**, see `quality`) \| `ai_optimized` (**not lossless**) |
 | `format` | `"smallest_compatible"` | `smallest_compatible` \| `png` \| `webp` \| `original` |
 | `suffix` | `"_compressed"` | added to output names. AI mode always uses `_ai_optimized` |
 | `template` | `"{name}{suffix}.{ext}"` | tokens `{name} {suffix} {ext} {format} {saved_percent}` |
 | `notifications` | `false` | |
+| `quality.reduction_percent` | `10` | reduced mode: 1-90. The result must stay above `14 + 0.3 x (100 - n)` dB PSNR, else the lossless result is used. Outputs use `_reduced`. Needs about 32 bytes of memory per pixel: raise `resources.memory_mb` for 4K |
 | `ai.max_edge` | `1568` | AI mode: longer side is reduced to this many pixels, never enlarged |
 | `hotkeys.copy_latest` | `"ctrl+alt+shift+c"` | needs at least one modifier and one key; `""` disables it |
 
-CLI spellings are shorter: `--mode strict|pixel|ai`, `--format smallest|png|webp|original`.
+CLI spellings are shorter: `--mode strict|pixel|reduced|ai`, `--reduction 1-90` (implies reduced), `--force` (also process files named "compressed"), `--format smallest|png|webp|original`.
 
 ## `clipboard`
 
@@ -36,6 +37,27 @@ CLI spellings are shorter: `--mode strict|pixel|ai`, `--format smallest|png|webp
 | `save_original` | `false` | |
 | `cache_mb` | `50` | clipboard cache size cap |
 | `retention_hours` | `24` | clipboard cache age cap |
+
+## `external` (optional online service)
+
+Off by default. Used only when `enabled` and `consent` are true **and** the mode is `reduced`. The Settings window sets `consent` after showing the upload notice.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | |
+| `consent` | `false` | must be `true` when enabled |
+| `preset` | `"tinypng"` | `tinypng` \| `custom` |
+| `url` | `https://api.tinify.com/shrink` | `https`, or `http` only for localhost |
+| `auth` / `auth_header` | `basic` / `""` | `basic` (user `api`) \| `bearer` \| `header` (name in `auth_header`) \| `none` |
+| `response` / `json_path` | `location` / `output.url` | `location` header \| `json_url` field \| `binary` body |
+| `api_key_protected` | `""` | key encrypted with Windows DPAPI (set by Settings) |
+| `api_key_env` | `MEDIACOMPACT_API_KEY` | environment variable that overrides the stored key |
+| `max_upload_mb` | `5` | larger pictures are not uploaded |
+| `monthly_limit` | `500` | uploads per calendar month, `0` = no limit |
+| `skip_if_local_saves_percent` | `60` | no upload when the local result already saved this much |
+| `timeout_seconds` | `60` | |
+
+An online result is used only if it decodes, has the same size and stays above the quality floor.
 
 ## `resources`
 
@@ -85,7 +107,7 @@ Set `path` (the default is empty). Omitted override keys inherit the global valu
 | `exclude_extensions` | `[]` | |
 | `exclude_dirs` | `node_modules .git target build dist obj __pycache__` | |
 | `min_input_kb`, `max_input_mb`, `min_savings_percent`, `min_savings_kb` | global | overrides |
-| `effort`, `mode`, `format` | global | overrides |
+| `effort`, `mode`, `format`, `reduction_percent` | global | overrides |
 | `destination` | `{"type":"same"}` | see below |
 | `template` | `""` (use global) | file name template |
 | `retention_days` | off | delete this rule's generated outputs after N days, only if unmodified and hash-matching |

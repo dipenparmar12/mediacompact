@@ -1,7 +1,8 @@
 # MediaCompact documentation
 
-Offline, lossless screenshot and image optimizer for Windows. Originals are never touched; each
-optimized copy is decoded again and compared before it is published. No network code.
+Offline screenshot and image optimizer for Windows, lossless by default. Originals are never touched; each
+optimized copy is decoded again and compared before it is published. Optional lossy "reduce quality"
+mode; an optional online optimizer exists but is off by default and needs your consent.
 
 | I want to... | Read |
 |---|---|
@@ -29,7 +30,8 @@ optimized copy is decoded again and compared before it is published. No network 
   Object (memory limit, timeout). A crash cannot take the tray app down.
 - Verification: pixels (BLAKE3 of all pixel bytes plus dimensions, colour type, bit depth) must match
   via an independent decoder; strict mode also compares metadata. Anything unprovable is discarded.
-- Supported: PNG, BMP (to PNG/WebP), JPEG (coefficient-preserving), lossless WebP. Skipped on purpose:
+- Reduced mode (`mode: reduced`, `quality.reduction_percent` 1-90) is lossy but checked against a PSNR floor; files named "compressed" are skipped (`--force` overrides). See [CONFIGURATION.md](CONFIGURATION.md) for the `external` online service.
+- Supported: PNG, BMP (to PNG/WebP), JPEG (coefficient-preserving), lossless WebP; lossy WebP only in reduced mode. Skipped on purpose:
   GIF, APNG, animated or lossy WebP, symlinks/junctions.
 - State lives in `%LOCALAPPDATA%\MediaCompact` (or `data\` beside the exe in portable mode).
 - Lossless saves **transfer size**, not disk space and not AI-model token cost.
