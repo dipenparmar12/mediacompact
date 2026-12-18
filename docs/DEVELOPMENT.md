@@ -21,7 +21,10 @@ For anyone building, changing, testing or releasing MediaCompact. Design rationa
 | `src/compression/`, `src/storage/`, `src/app/` | codecs and verification; output/index/cache/log; tray, watcher, clipboard, settings |
 | `build.rs`, `mediacompact.manifest` | embeds the manifest (`asInvoker`, no admin) |
 | `installer/` | separate crate: the per-user setup program, embeds both exes |
+| `tests/*.rs` | integration tests (pipeline, codecs, ai_mode, config_and_output, reduced, external, state, engine, faults, e2e) |
 | `examples/bench.rs` | throughput/memory benchmark driver |
+| `.github/workflows/ci.yml` | on pushes to `main` and on pull requests: `cargo fmt --check`, `clippy -D warnings`, `cargo test --locked`, release build |
+| `.github/workflows/release.yml` | on a `v*` tag: checks the tag against both manifest versions, packages, publishes the GitHub release assets |
 | `scripts/` | `build.ps1`, `package.ps1`, `run-all-tests.ps1`, `licenses.ps1` |
 | `benchmarks/` | PowerShell harnesses and raw results behind BENCHMARKS.md |
 | `releases/` | **git-ignored** build output; attach to GitHub Releases instead of committing |
@@ -73,12 +76,13 @@ powershell -File scripts\licenses.ps1         # refresh THIRD_PARTY_LICENSES.md
 
 ## Known gaps in this repository (read before relying on the docs)
 
-- **The automated test suite is not in this repository.** [TEST_REPORT.md](TEST_REPORT.md) describes
-  84 tests in `tests/*.rs` (pipeline, codecs, ai_mode, config_and_output, state, engine, faults,
-  e2e), and `build.ps1` / `run-all-tests.ps1` call `cargo test --test e2e`, but no `tests/`
-  directory and no `#[test]` function exist in the committed tree. Until the files are restored,
-  `cargo test` passes with zero tests, CI proves only that the code builds and lints, and the test
-  report cannot be reproduced from this checkout.
+- **Test counts in [TEST_REPORT.md](TEST_REPORT.md) are behind the source.** The suite is in the
+  repository: `tests/*.rs` holds 118 `#[test]` functions, 111 that run in a plain `cargo test` and 7
+  marked `#[ignore]` (clipboard, hotkey, registry, 1,003-file burst). The recorded run in
+  `test-run-2026-12-18.txt` reports 113 (109 + 4); five tests were added after it. Re-run
+  `scripts\run-all-tests.ps1` and update the counts before relying on them.
+- The test suite's `#[ignore]` tests need an interactive Windows session (real clipboard, global
+  hotkey, registry); CI runs only the plain `cargo test`.
 - Windows 10 was never tested; only Windows 11 on one machine.
 - Binaries are unsigned (SmartScreen warns on first run).
 - Dark theme is not supported.

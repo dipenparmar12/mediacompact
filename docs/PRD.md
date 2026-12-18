@@ -5,6 +5,15 @@ Version 1.0 | Windows 10/11 | Rust | Offline | Working name and proposed MIT lic
 > This is the requirements document the implementation was built from. How each requirement was
 > met, and what was and was not validated, is in [TEST_REPORT.md](TEST_REPORT.md) and
 > [ARCHITECTURE.md](ARCHITECTURE.md).
+>
+> **Status note (2026-12-18).** The application is implemented; this PRD describes the requirements,
+> not the current behaviour. These requirements have since been changed or extended in the code:
+> - FR-004 says originals are never renamed or moved. The opt-in per-folder *archive original*
+>   setting (`archive_original`) moves a source into an `Original` subfolder after a verified copy is saved.
+> - FR-008 says permanent output deletion requires an explicit policy. The folder rule `retention_days`
+>   is that policy: it deletes only generated copies that are unchanged and match the hash the app wrote.
+> - Section 6 is a partial example. [CONFIGURATION.md](CONFIGURATION.md) lists every key and default.
+> - Section 10's closing sentence is out of date; see the note there.
 
 ## 1. Purpose
 Build a lightweight native Windows tray utility that detects screenshots, clipboard images and files in configured folders, creates verified lossless optimized copies, and never modifies originals. No cloud, API fees, telemetry, GPU, AI runtime or mandatory network access. Lossless compression reduces transfer bytes, not necessarily AI image tokens. Optional resizing is a separate opt-in mode.
@@ -91,4 +100,4 @@ Unit tests: naming, rules, budgets, queue, dedup, config, cleanup ownership. Int
 6. Windows integration tests, resource benchmarks, security review, packaging and documentation.
 
 ## 10. Delivery and definition of done
-Deliver source, Cargo.lock, README, PRD, architecture notes, benchmark report, test report, license notices, portable x64 executable, SHA-256 checksum and optional per-user installer. Build with `cargo build --release --locked`; run fmt, clippy and tests in CI. No mandatory runtime download. Uninstall removes startup registration and app-owned temporary data only; preserve originals and permanent outputs. Document unsupported formats and clipboard limitations. No placeholder features, fabricated benchmarks or claims of completion without Windows validation. Working name, MIT license, numeric budgets and dependency choices are proposed defaults requiring implementation validation. This PRD is not an implemented or tested application.
+Deliver source, Cargo.lock, README, PRD, architecture notes, benchmark report, test report, license notices, portable x64 executable, SHA-256 checksum and optional per-user installer. Build with `cargo build --release --locked`; run fmt, clippy and tests in CI. No mandatory runtime download. Uninstall removes startup registration and app-owned temporary data only; preserve originals and permanent outputs. Document unsupported formats and clipboard limitations. No placeholder features, fabricated benchmarks or claims of completion without Windows validation. Working name, MIT license, numeric budgets and dependency choices are proposed defaults requiring implementation validation. (Written before implementation. The application now exists; see the status note at the top of this document and TEST_REPORT.md for what was verified.)

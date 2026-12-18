@@ -38,8 +38,11 @@ mode; an optional online optimizer exists but is off by default and needs your c
 
 ## Status of the claims in these documents
 
-Confirmed by running or reading the code: configuration keys and defaults (`src/config.rs`), build
-scripts, CLI subcommand names. Reported by the original test and benchmark runs, one Windows 11
-machine, and **not reproducible from this checkout** because the test sources are missing (see
-[DEVELOPMENT.md](DEVELOPMENT.md), "Known gaps"): the test counts, PRD acceptance results and
-benchmark figures. Not tested at all: Windows 10, code signing, other CPU architectures.
+Confirmed by reading the code in this checkout (2026-12-18): configuration keys and defaults
+(`src/config.rs`), CLI subcommands and exit codes, the IPC command set, the tray menu labels, the
+build scripts and CI workflows, and the crate versions in `Cargo.lock`. The test sources are in
+`tests/` (118 `#[test]` functions in the current source). The recorded test run
+(`test-run-2026-12-18.txt`) and the benchmark figures came from one Windows 11 machine and were
+**not re-run** for this review; the per-file test counts in TEST_REPORT.md now match the source, but
+the pass results do not cover the five tests added after that run (see [DEVELOPMENT.md](DEVELOPMENT.md),
+"Known gaps"). Not tested at all: Windows 10, code signing, other CPU architectures.
