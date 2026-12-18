@@ -363,6 +363,89 @@ fn folder_rules_filter_extensions_and_excluded_directories_and_route_outputs() {
 }
 
 #[test]
+fn verified_folder_jobs_archive_the_original_without_overwriting_or_watching_it_again() {
+    let root = temp("original-archive");
+    let watch = root.join("shots");
+    let archive = watch.join("Original");
+    fs::create_dir_all(&archive).unwrap();
+    fs::write(archive.join("Screenshot.png"), b"existing original").unwrap();
+    let source = watch.join("Screenshot.png");
+    let bytes = png(600);
+    fs::write(&source, &bytes).unwrap();
+    let mut config = cfg();
+    let rule = FolderRule {
+        archive_original: true,
+        recursive: true,
+        ..FolderRule::new(watch.display().to_string())
+    };
+    let archive_rule = FolderRule::new(archive.display().to_string());
+    config.folders = vec![rule.clone(), archive_rule.clone()];
+    init();
+    let engine = Engine::new(root.join("data"), config);
+    let run = |path: PathBuf, rule: &FolderRule| {
+        let mut job = Job::new(path, Origin::Folder(rule.path.clone()), Duration::ZERO);
+        let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+            panic!("folder job should finish");
+        };
+        report
+    };
+
+    let report = run(source.clone(), &rule);
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
+    let output = PathBuf::from(report.output.unwrap());
+    assert_eq!(output.parent(), Some(watch.as_path()));
+    assert!(output.is_file());
+    assert!(!source.exists(), "{:?}", report.reason);
+    assert_eq!(
+        fs::read(archive.join("Screenshot.png")).unwrap(),
+        b"existing original"
+    );
+    let archived = archive.join("Screenshot (1).png");
+    assert_eq!(fs::read(&archived).unwrap(), bytes);
+
+    let mut found = Vec::new();
+    scan(&rule, &watch, &mut found);
+    assert_eq!(found, vec![output]);
+    scan(&archive_rule, &archive, &mut found);
+    assert_eq!(found.len(), 1);
+    let skipped = run(archived.clone(), &archive_rule);
+    assert_eq!(skipped.status, "skipped");
+    assert_eq!(fs::read(archived).unwrap(), bytes);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_unavailable_original_archive_leaves_the_source_and_optimized_file_in_place() {
+    let root = temp("blocked-original-archive");
+    fs::write(root.join("Original"), b"do not replace").unwrap();
+    let source = root.join("Screenshot.png");
+    let bytes = png(600);
+    fs::write(&source, &bytes).unwrap();
+    let mut config = cfg();
+    let mut rule = FolderRule::new(root.display().to_string());
+    rule.archive_original = true;
+    config.folders.push(rule.clone());
+    init();
+    let engine = Engine::new(root.join("data"), config);
+    let mut job = Job::new(source.clone(), Origin::Folder(rule.path), Duration::ZERO);
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("folder job should finish");
+    };
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
+    assert!(
+        report
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("Original kept in place")
+    );
+    assert!(Path::new(&report.output.unwrap()).is_file());
+    assert_eq!(fs::read(source).unwrap(), bytes);
+    assert_eq!(fs::read(root.join("Original")).unwrap(), b"do not replace");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn directory_junctions_are_never_followed() {
     let root = temp("junction");
     let (real, watch) = (root.join("real"), root.join("watch"));

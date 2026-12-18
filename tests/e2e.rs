@@ -1380,6 +1380,7 @@ fn the_folder_dialog_edits_one_folder_and_cancel_changes_nothing() {
     ui::send(d, 310, 0x14E, 3, 0); // photo.optimized.png
     ui::send(d, 312, 0x14E, 4, 0); // quality: reduced 25%
     ui::set_text(d, 313, "20");
+    ui::send(d, 317, 0xF1, 1, 0); // archive originals
     ui::press(d, 1);
     assert!(wait(Duration::from_secs(5), || ui::find_class(
         tray.child.id(),
@@ -1399,6 +1400,7 @@ fn the_folder_dialog_edits_one_folder_and_cancel_changes_nothing() {
     assert_eq!(f["mode"], "reduced");
     assert_eq!(f["reduction_percent"], 25);
     assert_eq!(f["min_input_kb"], 20);
+    assert_eq!(f["archive_original"], true);
     let ext: Vec<&str> = f["include_extensions"]
         .as_array()
         .unwrap()
