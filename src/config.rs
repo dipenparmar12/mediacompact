@@ -63,6 +63,10 @@ pub enum Mode {
     /// Opt-in and NOT lossless: shrinks large images to `ai.max_edge` pixels. Outputs get the
     /// `_ai_optimized` suffix so they can never be mistaken for lossless copies.
     AiOptimized,
+    /// Opt-in and NOT lossless: gives up a chosen amount of quality (`quality.reduction_percent`)
+    /// for much smaller files, like online optimizers do. Every result is checked against a quality
+    /// floor derived from that percentage. Outputs get the `_reduced` suffix.
+    Reduced,
 }
 
 impl Mode {
@@ -71,6 +75,7 @@ impl Mode {
             "strict" | "strict_lossless" => Some(Self::StrictLossless),
             "pixel" | "pixel_lossless" => Some(Self::PixelLossless),
             "ai" | "ai_optimized" => Some(Self::AiOptimized),
+            "reduced" | "reduced_quality" => Some(Self::Reduced),
             _ => None,
         }
     }
@@ -92,6 +97,216 @@ impl Default for Ai {
 
 /// Suffix used for AI-optimized outputs regardless of the configured lossless suffix.
 pub const AI_SUFFIX: &str = "_ai_optimized";
+
+/// Suffix used for reduced-quality outputs regardless of the configured lossless suffix.
+pub const REDUCED_SUFFIX: &str = "_reduced";
+
+/// Settings of the reduced-quality mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quality {
+    /// How much quality the user is willing to give up, 1-90. 10 is "visually identical" for most
+    /// pictures; 50 is clearly smaller and visibly softer.
+    pub reduction_percent: u32,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Self {
+            reduction_percent: 10,
+        }
+    }
+}
+
+/// The quality floor, as peak signal-to-noise ratio in dB, that a reduced-quality result must
+/// still reach. 10% -> 41 dB (very hard to see), 25% -> 36.5 dB, 50% -> 29 dB, 90% -> 17 dB.
+pub fn target_psnr(reduction_percent: u32) -> f64 {
+    14.0 + 0.3 * f64::from(100 - reduction_percent.min(100))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preset {
+    Tinypng,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthStyle {
+    /// HTTP Basic with user `api` and the key as password (TinyPNG).
+    Basic,
+    /// `Authorization: Bearer <key>`.
+    Bearer,
+    /// The key in a header named by `auth_header`.
+    Header,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseStyle {
+    /// The result URL is in the `Location` response header (TinyPNG).
+    Location,
+    /// The response is JSON and `json_path` names the field holding the result URL.
+    JsonUrl,
+    /// The response body is the optimized image.
+    Binary,
+}
+
+/// An optional online optimizer. Off by default; images leave the computer only when this is
+/// enabled *and* consent was given *and* the mode is "reduced".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct External {
+    pub enabled: bool,
+    /// Set by the Settings window after the user accepted the upload notice.
+    pub consent: bool,
+    pub preset: Preset,
+    pub url: String,
+    pub auth: AuthStyle,
+    pub auth_header: String,
+    /// The API key, protected with Windows DPAPI (readable only by this Windows account).
+    pub api_key_protected: String,
+    /// Name of an environment variable that overrides the stored key.
+    pub api_key_env: String,
+    pub response: ResponseStyle,
+    pub json_path: String,
+    pub max_upload_mb: u32,
+    /// Stop using the service after this many uploads in a calendar month (0 = no limit).
+    pub monthly_limit: u32,
+    /// Do not spend a service call when the local result already saved at least this much.
+    pub skip_if_local_saves_percent: u32,
+    pub timeout_seconds: u32,
+}
+
+/// A parsed service address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceUrl {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    /// Path and query, always starting with `/`.
+    pub path: String,
+}
+
+/// Accepts `https://host[:port]/path`; plain `http://` only for this computer (testing).
+pub fn parse_service_url(url: &str) -> Result<ServiceUrl, String> {
+    let (https, rest) = match url.strip_prefix("https://") {
+        Some(r) => (true, r),
+        None => (
+            false,
+            url.strip_prefix("http://")
+                .ok_or("the address must start with https://")?,
+        ),
+    };
+    if rest
+        .chars()
+        .any(|c| c.is_control() || c == ' ' || c == '\\')
+    {
+        return Err("the address contains invalid characters".into());
+    }
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_string()),
+        Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
+        None => (rest, "/".to_string()),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("the address needs a host name and no user name".into());
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (h, tail) = v6.split_once(']').ok_or("bad IPv6 address")?;
+        (h.to_string(), tail.strip_prefix(':').map(str::parse::<u16>))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p.parse::<u16>())),
+            None => (authority.to_string(), None),
+        }
+    };
+    let port = match port {
+        Some(Ok(p)) if p > 0 => p,
+        Some(_) => return Err("bad port number".into()),
+        None => {
+            if https {
+                443
+            } else {
+                80
+            }
+        }
+    };
+    let loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
+    if !https && !loopback {
+        return Err("unencrypted http:// is only allowed for localhost; use https://".into());
+    }
+    if host.is_empty() {
+        return Err("the address needs a host name".into());
+    }
+    Ok(ServiceUrl {
+        https,
+        host,
+        port,
+        path,
+    })
+}
+
+impl External {
+    pub fn validate(&self) -> Result<(), String> {
+        in_range("external.max_upload_mb", self.max_upload_mb, 1, 100)?;
+        in_range("external.monthly_limit", self.monthly_limit, 0, 1_000_000)?;
+        in_range(
+            "external.skip_if_local_saves_percent",
+            self.skip_if_local_saves_percent,
+            0,
+            100,
+        )?;
+        in_range("external.timeout_seconds", self.timeout_seconds, 5, 300)?;
+        if !self.enabled {
+            return Ok(());
+        }
+        if !self.consent {
+            return Err(
+                "the online service cannot be enabled before the upload notice is accepted".into(),
+            );
+        }
+        parse_service_url(&self.url).map_err(|e| format!("external.url: {e}"))?;
+        if self.auth == AuthStyle::Header
+            && (self.auth_header.is_empty()
+                || !self
+                    .auth_header
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        {
+            return Err("external.auth_header must be a header name such as X-Api-Key".into());
+        }
+        if self.response == ResponseStyle::JsonUrl && self.json_path.trim().is_empty() {
+            return Err(
+                "external.json_path must name the field that holds the result address".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Default for External {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            consent: false,
+            preset: Preset::Tinypng,
+            url: "https://api.tinify.com/shrink".into(),
+            auth: AuthStyle::Basic,
+            auth_header: String::new(),
+            api_key_protected: String::new(),
+            api_key_env: "MEDIACOMPACT_API_KEY".into(),
+            response: ResponseStyle::Location,
+            json_path: "output.url".into(),
+            max_upload_mb: 5,
+            monthly_limit: 500,
+            skip_if_local_saves_percent: 60,
+            timeout_seconds: 60,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -247,6 +462,8 @@ pub struct FolderRule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reduction_percent: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<Mode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<Format>,
@@ -273,6 +490,7 @@ impl Default for FolderRule {
             min_savings_percent: None,
             min_savings_kb: None,
             effort: None,
+            reduction_percent: None,
             mode: None,
             format: None,
             destination: Destination::Same,
@@ -327,6 +545,9 @@ impl FolderRule {
         e.min_savings_percent = self.min_savings_percent.unwrap_or(e.min_savings_percent);
         e.min_savings_kb = self.min_savings_kb.unwrap_or(e.min_savings_kb);
         c.effort = self.effort.unwrap_or(c.effort);
+        if let Some(r) = self.reduction_percent {
+            c.quality.reduction_percent = r;
+        }
         c.mode = self.mode.unwrap_or(c.mode);
         c.format = self.format.unwrap_or(c.format);
         if !self.template.is_empty() {
@@ -349,6 +570,8 @@ pub struct Config {
     pub template: String,
     pub clipboard: Clipboard,
     pub ai: Ai,
+    pub quality: Quality,
+    pub external: External,
     pub folders: Vec<FolderRule>,
     pub resources: Resources,
     pub eligibility: Eligibility,
@@ -432,6 +655,8 @@ impl Default for Config {
             template: DEFAULT_TEMPLATE.into(),
             clipboard: Clipboard::default(),
             ai: Ai::default(),
+            quality: Quality::default(),
+            external: External::default(),
             folders: Vec::new(),
             resources: Resources::default(),
             eligibility: Eligibility::default(),
@@ -550,6 +775,13 @@ impl Config {
         in_range("eligibility.max_input_mb", e.max_input_mb, 1, 1024)?;
         in_range("eligibility.max_megapixels", e.max_megapixels, 1, 1000)?;
         in_range("ai.max_edge", self.ai.max_edge, 64, 16_384)?;
+        in_range(
+            "quality.reduction_percent",
+            self.quality.reduction_percent,
+            1,
+            90,
+        )?;
+        self.external.validate()?;
         in_range("clipboard.cache_mb", self.clipboard.cache_mb, 0, 10_000)?;
         in_range(
             "clipboard.retention_hours",
@@ -571,6 +803,9 @@ impl Config {
             let at = |m: &str| format!("folders[{i}]: {m}");
             if f.path.trim().is_empty() {
                 return Err(at("path is empty"));
+            }
+            if let Some(r) = f.reduction_percent {
+                in_range("reduction_percent", r, 1, 90).map_err(|e| at(&e))?;
             }
             if !f.template.is_empty() {
                 validate_template(&f.template).map_err(|e| at(&e))?;
@@ -622,14 +857,17 @@ impl Config {
     /// Hash of every setting that changes what a compression produces; part of the dedup key.
     pub fn fingerprint(&self) -> String {
         let key = format!(
-            "{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
+            "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}",
             self.effort,
             self.mode,
             self.format,
             self.eligibility,
             self.suffix,
             self.template,
-            self.ai.max_edge
+            self.ai.max_edge,
+            self.quality.reduction_percent,
+            self.external.enabled && self.external.consent,
+            self.external.url
         );
         blake3::hash(key.as_bytes()).to_hex()[..16].to_string()
     }

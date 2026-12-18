@@ -94,8 +94,8 @@ struct JobArgs {
     /// Output format
     #[arg(long, value_parser = ["smallest", "png", "webp", "original"])]
     format: Option<String>,
-    /// Compression mode: strict (default), pixel (may drop metadata), ai (shrinks large images; not lossless)
-    #[arg(long, value_parser = ["strict", "pixel", "ai"])]
+    /// Compression mode: strict (default), pixel (may drop metadata), reduced (lossy, see --reduction), ai (shrinks large images)
+    #[arg(long, value_parser = ["strict", "pixel", "reduced", "ai"])]
     mode: Option<String>,
     /// Write outputs to this directory instead of beside the source
     #[arg(long)]
@@ -106,6 +106,12 @@ struct JobArgs {
     /// Compress and verify, but write nothing
     #[arg(long)]
     dry_run: bool,
+    /// Quality to give up, 1-90 (implies --mode reduced). 10 is visually identical for most images.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=90))]
+    reduction: Option<u32>,
+    /// Also process files whose name already says "compressed"
+    #[arg(long)]
+    force: bool,
 }
 
 pub fn run() -> ExitCode {
@@ -161,6 +167,8 @@ pub fn run() -> ExitCode {
                     path: path.clone(),
                     format: opts.format.clone(),
                     mode: opts.mode.clone(),
+                    reduction: opts.reduction,
+                    force: opts.force,
                     effort: opts.effort.clone(),
                     output: opts.output.as_deref().map(absolute),
                     dry_run: opts.dry_run,
@@ -187,6 +195,8 @@ pub fn run() -> ExitCode {
                     recursive,
                     format: opts.format.clone(),
                     mode: opts.mode.clone(),
+                    reduction: opts.reduction,
+                    force: opts.force,
                     effort: opts.effort.clone(),
                     output: opts.output.as_deref().map(absolute),
                     dry_run: opts.dry_run,
@@ -218,7 +228,14 @@ fn absolute(p: &Path) -> PathBuf {
 
 fn overrides(a: &JobArgs) -> Overrides {
     Overrides {
-        mode: a.mode.as_deref().and_then(crate::config::Mode::parse),
+        // --reduction on its own means reduced-quality mode.
+        mode: a
+            .mode
+            .as_deref()
+            .and_then(crate::config::Mode::parse)
+            .or(a.reduction.map(|_| crate::config::Mode::Reduced)),
+        reduction: a.reduction,
+        force: a.force,
         format: a.format.as_deref().and_then(Format::parse),
         effort: a.effort.as_deref().and_then(Effort::parse),
         out_dir: a.output.as_deref().map(absolute),

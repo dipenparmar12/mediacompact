@@ -308,6 +308,7 @@ dependencies = [
  "image",
  "mozjpeg-sys",
  "oxipng",
+ "png",
  "serde",
  "serde_json",
  "webp",

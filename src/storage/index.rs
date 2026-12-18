@@ -50,10 +50,32 @@ impl Stats {
     }
 }
 
+/// Uploads to the online service in one calendar month (`month` is "YYYY-MM").
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ExternalUsage {
+    month: String,
+    count: u32,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Data {
     entries: VecDeque<Entry>,
     stats: Stats,
+    #[serde(default)]
+    external: ExternalUsage,
+}
+
+/// "YYYY-MM" for a Unix time (UTC), from the days-since-epoch civil calendar algorithm.
+pub fn month_key(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}")
 }
 
 pub struct Index {
@@ -174,6 +196,23 @@ impl Index {
             .retain(|e| !(e.src == entry.src && e.fp == entry.fp && e.status != "compressed"));
         self.data.entries.push_back(entry);
         self.trim();
+    }
+
+    /// Uploads made in the month containing `now`.
+    pub fn external_used(&self, now: u64) -> u32 {
+        if self.data.external.month == month_key(now) {
+            self.data.external.count
+        } else {
+            0
+        }
+    }
+
+    pub fn note_external_use(&mut self, now: u64) {
+        let m = month_key(now);
+        if self.data.external.month != m {
+            self.data.external = ExternalUsage { month: m, count: 0 };
+        }
+        self.data.external.count += 1;
     }
 
     pub fn count_error(&mut self) {

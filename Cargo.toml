@@ -13,10 +13,11 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "deriv
 image = { version = "0.25.10", default-features = false, features = ["png", "bmp", "jpeg", "webp"] }
 mozjpeg-sys = { version = "2.2.3", default-features = false }
 oxipng = { version = "10.2.1", default-features = false }
+png = { version = "0.18", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 webp = { version = "0.3.1", default-features = false }
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Console", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_UI_HiDpi", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Console", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_UI_HiDpi", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_System_WindowsProgramming"] }
 
 [profile.release]
 opt-level = "s"

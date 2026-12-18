@@ -95,24 +95,29 @@ mod win {
         (ft(&i), ft(&k) + ft(&u) - ft(&i))
     }
 
-    static LAST: Mutex<Option<(u64, u64, Instant)>> = Mutex::new(None);
+    /// Previous sample: cumulative idle and busy ticks, when it was taken, and the percentage.
+    static LAST: Mutex<Option<(u64, u64, Instant, u32)>> = Mutex::new(None);
 
-    /// System CPU use since the previous sample. When there is no recent sample (jobs are far
-    /// apart) a short 120 ms measurement is taken; this only happens right before a job runs.
+    /// System CPU use since the previous sample. Back-to-back checks (a burst of small jobs) reuse
+    /// the last answer; with no recent sample (jobs far apart) a short 300 ms measurement is taken,
+    /// which only happens right before a job runs.
     fn cpu_percent() -> u32 {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let (idle0, busy0) = match *last {
-            Some((i, b, t)) if t.elapsed() < Duration::from_secs(2) => (i, b),
+            Some((_, _, t, pct)) if t.elapsed() < Duration::from_millis(250) => return pct,
+            // A sample at least a quarter of a second old gives a meaningful average.
+            Some((i, b, t, _)) if t.elapsed() < Duration::from_secs(2) => (i, b),
             _ => {
                 let (i, b) = cpu_times();
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(300));
                 (i, b)
             }
         };
         let (idle1, busy1) = cpu_times();
-        *last = Some((idle1, busy1, Instant::now()));
         let (di, db) = (idle1.saturating_sub(idle0), busy1.saturating_sub(busy0));
-        (db * 100).checked_div(di + db).unwrap_or(0) as u32
+        let pct = (db * 100).checked_div(di + db).unwrap_or(0) as u32;
+        *last = Some((idle1, busy1, Instant::now(), pct));
+        pct
     }
 
     fn free_ram_mb() -> u64 {

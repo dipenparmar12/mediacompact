@@ -40,6 +40,8 @@ pub struct Request {
     pub cfg: Config,
     pub out_dir: Option<PathBuf>,
     pub dry_run: bool,
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Test support (debug builds only): run workers from a different executable, because the test
@@ -79,6 +81,14 @@ fn inject_fault() {
 
 /// Entry point of the worker process: one request on stdin, one report on stdout.
 pub fn worker_main() -> u8 {
+    // A worker that is killed for exceeding its memory limit must not pop up a crash dialog.
+    // SAFETY: plain process-wide error-mode flags.
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    }
     #[cfg(debug_assertions)]
     inject_fault();
     let mut input = String::new();
@@ -98,6 +108,7 @@ pub fn worker_main() -> u8 {
             cfg: &req.cfg,
             out_dir: req.out_dir.as_deref(),
             dry_run: req.dry_run,
+            force: req.force,
         },
     );
     let json = serde_json::to_string(&report).unwrap_or_default();

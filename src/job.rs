@@ -16,6 +16,8 @@ pub struct JobOptions<'a> {
     pub out_dir: Option<&'a Path>,
     /// Run everything including verification, but publish nothing.
     pub dry_run: bool,
+    /// Also process files whose name already says they were compressed.
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +38,15 @@ pub struct Report {
     /// BLAKE3 prefix of the source bytes and of the written output (dedup keys).
     pub source_hash: Option<String>,
     pub output_hash: Option<String>,
+    /// Measured quality of a lossy result against the source, in dB (higher is closer).
+    #[serde(default)]
+    pub psnr: Option<f64>,
+    /// True when the pixels were deliberately changed (reduced-quality or AI-optimized modes).
+    #[serde(default)]
+    pub lossy: bool,
+    /// True when the optional online service produced the result.
+    #[serde(default)]
+    pub external: bool,
 }
 
 impl Report {
@@ -55,6 +66,9 @@ impl Report {
             reason: None,
             source_hash: None,
             output_hash: None,
+            psnr: None,
+            lossy: false,
+            external: false,
         }
     }
 
@@ -119,10 +133,12 @@ pub fn process_file(path: &Path, opts: &JobOptions) -> Report {
 
 fn run(path: &Path, opts: &JobOptions, report: &mut Report) -> Result<(), Reject> {
     let cfg = opts.cfg;
-    if output::is_own_output(path, &cfg.suffix)
-        || output::is_own_output(path, crate::config::AI_SUFFIX)
+    if !opts.force
+        && let Some(marker) = output::find_marker(path, &output::generated_markers(cfg))
     {
-        return Err(Reject::Skipped("already a generated output".into()));
+        return Err(Reject::Skipped(format!(
+            "already looks compressed (the name contains \"{marker}\")"
+        )));
     }
     let before = identity(path)?;
     report.original_bytes = Some(before.len);
@@ -162,6 +178,9 @@ fn run(path: &Path, opts: &JobOptions, report: &mut Report) -> Result<(), Reject
     report.output_bytes = Some(out_len);
     report.saved_percent = Some((saved * 10.0).round() / 10.0);
     report.format = Some(compressed.format.ext().to_string());
+    report.psnr = compressed.psnr.map(|p| (p * 10.0).round() / 10.0);
+    report.lossy = compressed.lossy;
+    report.external = compressed.external;
 
     if !opts.dry_run {
         let stem = path
@@ -177,13 +196,19 @@ fn run(path: &Path, opts: &JobOptions, report: &mut Report) -> Result<(), Reject
         } else {
             dir
         };
-        let suffix = if cfg.mode == crate::config::Mode::AiOptimized {
-            crate::config::AI_SUFFIX
+        // Lossy results always carry their own suffix so they cannot be mistaken for lossless copies.
+        let suffix = match cfg.mode {
+            crate::config::Mode::AiOptimized => crate::config::AI_SUFFIX,
+            crate::config::Mode::Reduced if compressed.lossy => crate::config::REDUCED_SUFFIX,
+            _ => &cfg.suffix,
+        };
+        let template = if compressed.lossy && !cfg.template.contains("{suffix}") {
+            cfg.template.replace(".{ext}", "{suffix}.{ext}")
         } else {
-            &cfg.suffix
+            cfg.template.clone()
         };
         let name = output::output_name(
-            &cfg.template,
+            &template,
             stem,
             suffix,
             compressed.format,

@@ -43,6 +43,10 @@ pub enum Req {
         path: PathBuf,
         format: Option<String>,
         mode: Option<String>,
+        #[serde(default)]
+        reduction: Option<u32>,
+        #[serde(default)]
+        force: bool,
         effort: Option<String>,
         output: Option<PathBuf>,
         dry_run: bool,
@@ -52,6 +56,10 @@ pub enum Req {
         recursive: bool,
         format: Option<String>,
         mode: Option<String>,
+        #[serde(default)]
+        reduction: Option<u32>,
+        #[serde(default)]
+        force: bool,
         effort: Option<String>,
         output: Option<PathBuf>,
         dry_run: bool,

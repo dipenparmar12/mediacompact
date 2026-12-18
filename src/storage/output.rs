@@ -25,6 +25,57 @@ pub fn is_own_output(path: &Path, suffix: &str) -> bool {
         .is_some_and(|(base, n)| base.ends_with(suffix) && n.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// Words that mark a file name as something this app wrote: the configured suffix, the AI and
+/// reduced-quality suffixes, and the literal parts of every naming template ("compressed_{name}"
+/// gives "compressed", "{name}.optimized.{ext}" gives "optimized").
+pub fn generated_markers(cfg: &crate::config::Config) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut add = |s: &str| {
+        for w in s.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            let w = w.trim_matches('_').to_lowercase();
+            if w.len() >= 4 && !words.contains(&w) {
+                words.push(w);
+            }
+        }
+    };
+    add(&cfg.suffix);
+    add(crate::config::AI_SUFFIX);
+    add(crate::config::REDUCED_SUFFIX);
+    let templates = std::iter::once(cfg.template.as_str())
+        .chain(cfg.folders.iter().map(|f| f.template.as_str()));
+    for t in templates {
+        let mut literal = String::new();
+        let mut depth = 0;
+        for c in t.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ if depth == 0 => literal.push(c),
+                _ => {}
+            }
+        }
+        add(&literal);
+    }
+    words
+}
+
+/// The marker word if the file name (without extension) says it was already compressed by this
+/// app. A marker counts only as a whole word, so "decompressed_x" does not match "compressed".
+pub fn find_marker(path: &Path, markers: &[String]) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?.to_lowercase();
+    markers
+        .iter()
+        .find(|m| {
+            stem.match_indices(m.as_str()).any(|(i, _)| {
+                let before = stem[..i].chars().next_back();
+                let after = stem[i + m.len()..].chars().next();
+                before.is_none_or(|c| !c.is_alphanumeric())
+                    && after.is_none_or(|c| !c.is_alphanumeric())
+            })
+        })
+        .cloned()
+}
+
 /// True for symlinks, junctions and other reparse points, which are never followed.
 pub fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {

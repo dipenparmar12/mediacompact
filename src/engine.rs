@@ -25,6 +25,10 @@ pub struct Overrides {
     pub effort: Option<Effort>,
     pub out_dir: Option<PathBuf>,
     pub dry_run: bool,
+    /// Also process files whose name already says "compressed".
+    pub force: bool,
+    /// Quality to give up in reduced-quality mode (1-90).
+    pub reduction: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +37,8 @@ pub enum RetryKind {
     Resources,
 }
 
+// One Outcome lives per job, so the size difference between the variants does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     Done(Report),
     Retry {
@@ -56,6 +62,8 @@ pub struct Status {
     pub working_set_mb: Option<u64>,
     pub uptime_seconds: u64,
     pub watched_folders: usize,
+    /// Uploads to the online service this calendar month.
+    pub external_used: u32,
 }
 
 struct Slots {
@@ -177,6 +185,9 @@ impl Engine {
             .map_or_else(|| (*base).clone(), |r| r.apply(&base));
         cfg.format = ov.format.unwrap_or(cfg.format);
         cfg.mode = ov.mode.unwrap_or(cfg.mode);
+        if let Some(r) = ov.reduction {
+            cfg.quality.reduction_percent = r;
+        }
         if matches!(job.origin, Origin::Clipboard { .. }) {
             cfg.format = Format::Png; // clipboard consumers expect PNG
         }
@@ -222,15 +233,22 @@ impl Engine {
         };
 
         // Cheap, local checks first. Every outcome is remembered, so a rescan always makes progress.
-        let early = if output::is_reparse_or_symlink(&meta) {
-            Some("symbolic links and reparse points are not followed")
+        let early: Option<String> = if output::is_reparse_or_symlink(&meta) {
+            Some("symbolic links and reparse points are not followed".into())
         } else if rule
             .as_ref()
             .is_some_and(|r| !r.extension_allowed(&path) || r.in_excluded_dir(&path))
         {
-            Some("excluded by folder rule")
+            Some("excluded by folder rule".into())
         } else if !is_clip && Self::in_output_dir(&base, &path) {
-            Some("inside an output folder")
+            Some("inside an output folder".into())
+        } else if !ov.force
+            && let Some(marker) = output::find_marker(&path, &output::generated_markers(&base))
+        {
+            // A copy this app already made (or one named like it): never compress it again.
+            Some(format!(
+                "already looks compressed (the name contains \"{marker}\")"
+            ))
         } else {
             None
         };
@@ -247,7 +265,14 @@ impl Engine {
         if let Some(e) =
             lock(&self.index).by_identity(&path, &ident, &fp, job.origin != Origin::Manual)
         {
-            return Outcome::Done(Report::with(&path, "skipped", already(e)));
+            // Asked for explicitly and the copy was deleted since: make it again. Forcing also
+            // overrides an earlier "skipped" record (for example one made because of the name).
+            let output_gone = e.status == "compressed"
+                && e.out.as_deref().is_some_and(|o| !Path::new(o).exists());
+            let forced_over_skip = ov.force && e.status != "compressed";
+            if !forced_over_skip && (job.origin != Origin::Manual || !output_gone) {
+                return Outcome::Done(Report::with(&path, "skipped", already(e)));
+            }
         }
         let dest = if is_clip {
             self.cache_dir()
@@ -292,9 +317,16 @@ impl Engine {
         };
         let (own, dup) = {
             let idx = lock(&self.index);
+            // The same bytes were processed before, but an explicit request may redo it when the
+            // copy is gone.
+            let redo = |e: &&Entry| {
+                job.origin == Origin::Manual
+                    && e.status == "compressed"
+                    && e.out.as_deref().is_some_and(|o| !Path::new(o).exists())
+            };
             (
                 idx.is_own_output(&hash),
-                idx.by_hash(&hash, &fp).map(already),
+                idx.by_hash(&hash, &fp).filter(|e| !redo(e)).map(already),
             )
         };
         if own {
@@ -322,14 +354,24 @@ impl Engine {
             );
         }
 
+        // The online service is capped per calendar month; at the cap this job stays local.
+        let mut worker_cfg = cfg.clone();
+        if worker_cfg.external.enabled && worker_cfg.external.monthly_limit > 0 {
+            let used = lock(&self.index).external_used(index::now_secs());
+            if used >= worker_cfg.external.monthly_limit {
+                worker_cfg.external.enabled = false;
+                log::info("online service monthly limit reached: using local compression only");
+            }
+        }
         let report = {
             let _slot = self.acquire();
             worker::run(
                 &Request {
                     path: path.clone(),
-                    cfg: cfg.clone(),
+                    cfg: worker_cfg,
                     out_dir: Some(dest),
                     dry_run: ov.dry_run,
+                    force: ov.force,
                 },
                 &self.registry,
             )
@@ -372,7 +414,7 @@ impl Engine {
             if suspend { "suspended" } else { "deferred" }
         ));
         let delay =
-            (Duration::from_secs(5) * 2u32.pow(job.attempts.min(6))).min(MAX_RESOURCE_DELAY);
+            (Duration::from_secs(2) * 2u32.pow(job.attempts.min(7))).min(MAX_RESOURCE_DELAY);
         Outcome::Retry {
             kind: RetryKind::Resources,
             reason,
@@ -410,6 +452,9 @@ impl Engine {
                 size: report.output_bytes.unwrap_or(0),
                 keep_days: r.keep_days,
             };
+            if report.external {
+                idx.note_external_use(index::now_secs());
+            }
             match (report.status.as_str(), rec) {
                 ("compressed", Some(r)) => {
                     idx.record(entry("compressed", r, None));
@@ -497,6 +542,9 @@ impl Engine {
             let floor = since.checked_sub(Duration::from_secs(60)).unwrap_or(since);
             let mut found = Vec::new();
             scan(rule, Path::new(&rule.path), &mut found);
+            // Files named "compressed" (including this app's own copies) never need a job.
+            let markers = output::generated_markers(&cfg);
+            found.retain(|f| output::find_marker(f, &markers).is_none());
             found.sort();
             let limit = cfg.resources.queue_limit as usize;
             let mut pushed = 0;
@@ -568,6 +616,18 @@ impl Engine {
         report
     }
 
+    /// True if the watcher can ignore this event: the file is unchanged since it was handled
+    /// (cloud-sync clients touch files without changing them).
+    pub fn is_known(&self, rule: &crate::config::FolderRule, path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        let fp = rule.apply(&self.config()).fingerprint();
+        lock(&self.index)
+            .by_identity(path, &index::identity(&meta), &fp, true)
+            .is_some()
+    }
+
     pub fn status(&self, queue: QueueStats, watched: usize) -> Status {
         let (permanent, stats) = {
             let idx = lock(&self.index);
@@ -595,6 +655,7 @@ impl Engine {
             working_set_mb: working_set_mb(),
             uptime_seconds: self.started.elapsed().as_secs(),
             watched_folders: watched,
+            external_used: lock(&self.index).external_used(index::now_secs()),
         }
     }
 }
