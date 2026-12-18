@@ -4,9 +4,11 @@
 
 pub mod clipboard;
 pub mod icon;
+pub mod rules;
 pub mod settings;
 pub mod startup;
 pub mod tray;
+pub mod ui;
 pub mod watcher;
 pub mod win;
 
@@ -107,7 +109,12 @@ impl App {
         let cfg = self.engine.config();
         let mut w = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
         w.stop();
-        *w = watcher::start(&cfg, &self.queue);
+        let engine = self.engine.clone();
+        *w = watcher::start(
+            &cfg,
+            &self.queue,
+            Arc::new(move |r, p| engine.is_known(r, p)),
+        );
     }
 
     /// Applies a validated config: engine, queue bound, workers, watchers, start-with-Windows.
@@ -275,12 +282,19 @@ fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
 }
 
 fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
-    let ov = |mode: &Option<String>,
+    let ov = |reduction: Option<u32>,
+              force: bool,
+              mode: &Option<String>,
               format: &Option<String>,
               effort: &Option<String>,
               output: &Option<PathBuf>,
               dry_run: bool| Overrides {
-        mode: mode.as_deref().and_then(config::Mode::parse),
+        mode: mode
+            .as_deref()
+            .and_then(config::Mode::parse)
+            .or(reduction.map(|_| config::Mode::Reduced)),
+        reduction,
+        force,
         format: format.as_deref().and_then(config::Format::parse),
         effort: effort.as_deref().and_then(config::Effort::parse),
         out_dir: output.clone(),
@@ -309,6 +323,8 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
             path,
             format,
             mode,
+            reduction,
+            force,
             effort,
             output,
             dry_run,
@@ -316,9 +332,10 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
             if app.queue.stats().paused {
                 return Resp::err("compression is paused; run `mediacompact resume`");
             }
-            let r = app
-                .engine
-                .run_manual(&path, &ov(&mode, &format, &effort, &output, dry_run));
+            let r = app.engine.run_manual(
+                &path,
+                &ov(reduction, force, &mode, &format, &effort, &output, dry_run),
+            );
             app.post(WM_STATE);
             Resp {
                 reports: vec![r],
@@ -330,6 +347,8 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
             recursive,
             format,
             mode,
+            reduction,
+            force,
             effort,
             output,
             dry_run,
@@ -344,7 +363,7 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
             let mut files = Vec::new();
             crate::engine::scan(&rule, &folder, &mut files);
             files.sort();
-            let ov = ov(&mode, &format, &effort, &output, dry_run);
+            let ov = ov(reduction, force, &mode, &format, &effort, &output, dry_run);
             let reports = files
                 .iter()
                 .map(|f| app.engine.run_manual(f, &ov))

@@ -6,6 +6,10 @@ use crate::queue::{Job, Origin, Push, Queue};
 use crate::storage::{log, output};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Lets the watcher ask the engine whether an event concerns an already handled, unchanged file.
+pub type KnownFn = Arc<dyn Fn(&FolderRule, &Path) -> bool + Send + Sync>;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -58,7 +62,12 @@ fn is_inside(inner: &Path, outer: &Path) -> bool {
     lower(inner).starts_with(lower(outer))
 }
 
-pub fn start(cfg: &Config, queue: &Arc<Queue>) -> Watchers {
+pub fn start(cfg: &Config, queue: &Arc<Queue>, known: KnownFn) -> Watchers {
+    let ctx = Arc::new(Ctx {
+        queue: queue.clone(),
+        markers: output::generated_markers(cfg),
+        known,
+    });
     let enabled: Vec<&FolderRule> = cfg.folders.iter().filter(|r| r.enabled).collect();
     let mut out = Watchers::default();
     for (i, rule) in enabled.iter().enumerate() {
@@ -81,7 +90,7 @@ pub fn start(cfg: &Config, queue: &Arc<Queue>) -> Watchers {
             ));
             continue;
         }
-        match spawn((*rule).clone(), queue.clone()) {
+        match spawn((*rule).clone(), ctx.clone()) {
             Some(w) => out.0.push(w),
             None => log::warn(&format!("cannot watch {}", rule.path)),
         }
@@ -89,7 +98,7 @@ pub fn start(cfg: &Config, queue: &Arc<Queue>) -> Watchers {
     out
 }
 
-fn spawn(rule: FolderRule, queue: Arc<Queue>) -> Option<Watcher> {
+fn spawn(rule: FolderRule, ctx: Arc<Ctx>) -> Option<Watcher> {
     let wide = super::win::wide(&rule.path);
     // SAFETY: NUL-terminated path; backup semantics are required to open a directory.
     let handle = unsafe {
@@ -109,7 +118,7 @@ fn spawn(rule: FolderRule, queue: Arc<Queue>) -> Option<Watcher> {
     let raw = handle as isize;
     let thread = std::thread::Builder::new()
         .name("watcher".into())
-        .spawn(move || watch_loop(raw as HANDLE, &rule, &queue))
+        .spawn(move || watch_loop(raw as HANDLE, &rule, &ctx))
         .ok()?;
     Some(Watcher {
         handle: raw,
@@ -117,7 +126,8 @@ fn spawn(rule: FolderRule, queue: Arc<Queue>) -> Option<Watcher> {
     })
 }
 
-fn watch_loop(handle: HANDLE, rule: &FolderRule, queue: &Queue) {
+fn watch_loop(handle: HANDLE, rule: &FolderRule, ctx: &Ctx) {
+    let queue = &ctx.queue;
     // 64 KB, DWORD-aligned as the API requires.
     let mut buf = vec![0u32; 16 * 1024];
     let root = PathBuf::from(&rule.path);
@@ -162,7 +172,7 @@ fn watch_loop(handle: HANDLE, rule: &FolderRule, queue: &Queue) {
                 rec.Action,
                 FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME
             ) {
-                consider(rule, &root.join(String::from_utf16_lossy(name)), queue);
+                consider(ctx, rule, &root.join(String::from_utf16_lossy(name)));
             }
             if rec.NextEntryOffset == 0 {
                 break;
@@ -174,15 +184,17 @@ fn watch_loop(handle: HANDLE, rule: &FolderRule, queue: &Queue) {
     unsafe { CloseHandle(handle) };
 }
 
-fn consider(rule: &FolderRule, path: &Path, queue: &Queue) {
+/// Decides whether a file event is worth a job. Cheap checks only: it runs on the watcher thread.
+fn consider(ctx: &Ctx, rule: &FolderRule, path: &Path) {
     if !rule.extension_allowed(path) || rule.in_excluded_dir(path) {
         return;
     }
-    let suffix_hint = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.contains("_compressed"));
-    if suffix_hint && output::is_own_output(path, "_compressed") {
+    // Names that say "already compressed" are never queued (the engine checks again).
+    if output::find_marker(path, &ctx.markers).is_some() {
+        return;
+    }
+    // Cloud-sync clients touch files without changing them: unchanged files are not queued.
+    if (ctx.known)(rule, path) {
         return;
     }
     let job = Job::new(
@@ -190,7 +202,23 @@ fn consider(rule: &FolderRule, path: &Path, queue: &Queue) {
         Origin::Folder(rule.path.clone()),
         DEBOUNCE,
     );
-    if queue.push(job) == Push::Dropped {
-        log::warn("queue full: event dropped, folder flagged for reconciliation");
+    if ctx.queue.push(job) == Push::Dropped {
+        // One line per minute, not one per dropped event (a sync client can send thousands).
+        let now = crate::storage::index::now_secs();
+        if now.saturating_sub(LAST_FULL_LOG.swap(now, Ordering::Relaxed)) >= 60 {
+            log::warn(
+                "queue full: events are being dropped; the folder is flagged for a rescan (more drops are not logged for 60 s)",
+            );
+        }
     }
+}
+
+static LAST_FULL_LOG: AtomicU64 = AtomicU64::new(0);
+
+/// What a watcher thread needs besides its folder rule.
+pub struct Ctx {
+    pub queue: Arc<Queue>,
+    pub markers: Vec<String>,
+    /// True when the file is unchanged since it was handled.
+    pub known: KnownFn,
 }

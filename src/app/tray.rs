@@ -265,6 +265,17 @@ fn statistics(app: &Arc<App>) {
         s.queue.coalesced,
         s.working_set_mb.unwrap_or(0)
     );
+    if cfg.external.enabled {
+        t += &format!(
+            "\nOnline service: {} uploads this month (limit {})\n",
+            s.external_used,
+            if cfg.external.monthly_limit == 0 {
+                "none".into()
+            } else {
+                cfg.external.monthly_limit.to_string()
+            }
+        );
+    }
     if let Some(e) = &s.last_error {
         t += &format!("\nLast problem: {e}\n");
     }
