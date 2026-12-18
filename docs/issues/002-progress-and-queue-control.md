@@ -1,4 +1,4 @@
-# #2 Need progress bar, running items, completed items out of total if batches), stop,start que management and UI for that
+# Add batch progress view with running, completed and remaining items
 
 ## Summary
 

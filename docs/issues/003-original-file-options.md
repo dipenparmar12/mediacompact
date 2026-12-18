@@ -1,4 +1,4 @@
-# #3 Need to provide config if folder is given to compress images then options for what to do with originals, move,delete, keep it as it, etc for UX
+# Add per-folder options for originals: keep, move to archive, or delete after verified compression
 
 ## Summary
 

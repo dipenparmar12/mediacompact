@@ -1,4 +1,4 @@
-# #1 FIx on csv/excel copied data converted into image (we need to pick the conversation smartly)
+# Keep copied CSV and Excel data as text instead of converting it to an image
 
 ## Summary
 

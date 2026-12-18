@@ -1,4 +1,4 @@
-# #5 pause options for 1 min, 5 min 10 min, until restart, or permenet until enabled
+# Add timed pause options: 1, 5 or 10 minutes, until restart, or until re-enabled
 
 ## Summary
 

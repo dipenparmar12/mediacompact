@@ -1,4 +1,4 @@
-# #4 GOod and relaible UX in system Stray (like dropbox, Onedrive has good UX/UI
+# Improve system tray status and menu UX
 
 ## Summary
 
