@@ -119,6 +119,9 @@ pub struct Job {
     pub busy: u32,
     /// Order among due jobs: lower runs first. "Run next" and "Run last" change it.
     pub rank: i64,
+    /// What to do with the source after a verified copy, chosen for this job (Compress Folder).
+    /// `None` follows the folder rule.
+    pub originals: Option<crate::config::Originals>,
 }
 
 impl Job {
@@ -130,6 +133,7 @@ impl Job {
             attempts: 0,
             busy: 0,
             rank: 0,
+            originals: None,
         }
     }
 }

@@ -23,6 +23,8 @@ pub enum Outcome {
         before: u64,
         after: u64,
         output: Option<PathBuf>,
+        /// A warning that came with the result (for example: the original could not be moved).
+        note: Option<String>,
     },
     /// Nothing smaller was possible, or the file was already done.
     Unchanged(String),
@@ -41,6 +43,7 @@ impl Outcome {
                 before: r.original_bytes.unwrap_or(0),
                 after: r.output_bytes.unwrap_or(0),
                 output: r.output.as_ref().map(PathBuf::from),
+                note: r.reason.clone().filter(|n| !n.is_empty()),
             },
             "cancelled" => Outcome::Cancelled,
             "error" => Outcome::Failed(if reason.is_empty() {

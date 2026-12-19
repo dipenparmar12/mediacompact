@@ -1,7 +1,7 @@
 //! Host-side job runner shared by the tray app, the CLI and IPC. For each job it checks
 //! resources, file readiness and duplicates, runs the isolated worker, then records the result.
 
-use crate::config::{Config, Destination, Effort, Format};
+use crate::config::{Config, Destination, Effort, Format, Originals};
 use crate::job::Report;
 use crate::queue::{Job, Origin, Push, Queue, QueueStats, Work};
 use crate::resources::{self, Decision};
@@ -389,27 +389,45 @@ impl Engine {
                 &self.registry,
             )
         };
+        // What happens to the original: the job's own choice (Compress Folder), else the folder
+        // rule's. Only after a verified copy, never for clipboard snapshots, never on a dry run.
+        let originals = job
+            .originals
+            .unwrap_or_else(|| rule.as_ref().map_or(Originals::Keep, |r| r.originals()));
         if report.verified
             && report.status == "compressed"
             && !ov.dry_run
-            && rule.as_ref().is_some_and(|rule| rule.archive_original)
+            && !is_clip
+            && originals != Originals::Keep
             && let (Some(source_hash), Some(out), Some(out_hash)) =
                 (&report.source_hash, &report.output, &report.output_hash)
         {
-            match crate::storage::archive::move_verified(
-                &path,
-                source_hash,
-                Path::new(out),
-                out_hash,
-            ) {
-                Ok(archived) => log::info(&format!(
-                    "original archived: {} -> {}",
-                    path.display(),
-                    archived.display()
-                )),
+            let result = match originals {
+                Originals::RecycleBin => crate::storage::archive::recycle_verified(
+                    &path,
+                    source_hash,
+                    Path::new(out),
+                    out_hash,
+                )
+                .map(|()| "moved to the Recycle Bin".to_string()),
+                _ => crate::storage::archive::move_verified(
+                    &path,
+                    source_hash,
+                    Path::new(out),
+                    out_hash,
+                )
+                .map(|archived| format!("archived: {}", archived.display())),
+            };
+            match result {
+                Ok(done) => log::info(&format!("original {done}: {}", path.display())),
                 Err(e) => {
+                    let place = if originals == Originals::RecycleBin {
+                        "the Recycle Bin"
+                    } else {
+                        "Original"
+                    };
                     let warning =
-                        format!("Original kept in place. Could not move it to Original: {e}");
+                        format!("Original kept in place. Could not move it to {place}: {e}");
                     log::warn(&format!("{}: {warning}", path.display()));
                     report.reason = Some(warning);
                 }

@@ -5,7 +5,7 @@
 
 use super::ui::{self, Builder, PRESETS, text};
 use super::{tray, win};
-use crate::config::{Config, Destination, FolderRule, Mode};
+use crate::config::{Config, Destination, FolderRule, Mode, Originals};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,13 +39,16 @@ pub const ID_MIN_KB: i32 = 313;
 pub const ID_KEEP_DAYS: i32 = 314;
 pub const ID_SKIP_DIRS: i32 = 315;
 pub const ID_PATH: i32 = 316;
-pub const ID_ARCHIVE_ORIGINAL: i32 = 317;
+pub const ID_ORIGINALS: i32 = 317;
+pub const ID_ORIGINALS_NOTE: i32 = 318;
 
 const CLIENT_W: i32 = 560;
-const CLIENT_H: i32 = 482;
+const CLIENT_H: i32 = 530;
 const CB_SELCHANGE: usize = 1;
 
 static DONE: AtomicBool = AtomicBool::new(false);
+/// The originals choice before the last change, to go back to if the user does not confirm.
+static ORIGINALS_BEFORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ORIGINAL: Mutex<Option<FolderRule>> = Mutex::new(None);
 static RESULT: Mutex<Option<FolderRule>> = Mutex::new(None);
 
@@ -259,14 +262,20 @@ fn build(dlg: HWND, font: windows_sys::Win32::Graphics::Gdi::HFONT, dpi: u32, r:
     b.label_at(16, 200, "Ignore sub-folders named");
     b.edit(230, 310, &r.exclude_dirs.join(", "), ID_SKIP_DIRS, false, 0);
     b.y += 30;
-    b.check(
-        16,
-        525,
-        "After saving a copy, move the original to an ignored Original subfolder",
-        ID_ARCHIVE_ORIGINAL,
-        r.archive_original,
+    b.label_at(16, 200, "After a smaller copy, originals");
+    let choices: Vec<&str> = ui::ORIGINALS.iter().map(|(t, _)| *t).collect();
+    let current = ui::originals_index(r.originals());
+    ORIGINALS_BEFORE.store(current, Ordering::Relaxed);
+    b.combo(230, 310, ID_ORIGINALS, &choices, current);
+    b.y += 30;
+    b.note(
+        230,
+        310,
+        46,
+        ui::originals_note(r.originals()),
+        ID_ORIGINALS_NOTE,
     );
-    b.y += 44;
+    b.y += 58;
     b.button(340, 90, "OK", IDOK, true);
     b.button(440, 100, "Cancel", IDCANCEL, false);
     update(dlg);
@@ -274,10 +283,26 @@ fn build(dlg: HWND, font: windows_sys::Win32::Graphics::Gdi::HFONT, dpi: u32, r:
 
 /// Shows or enables the fields that depend on a choice.
 fn update(dlg: HWND) {
+    let o = ui::ORIGINALS[ui::selected(dlg, ID_ORIGINALS).min(2)].1;
+    ui::set_text(dlg, ID_ORIGINALS_NOTE, ui::originals_note(o));
     let d = ui::selected(dlg, ID_DEST);
     ui::enable(dlg, ID_DEST_TEXT, d != 0);
     ui::enable(dlg, ID_BROWSE as i32, d >= 2);
     ui::enable(dlg, ID_NAME_TEXT, ui::selected(dlg, ID_NAME) == 4);
+}
+
+/// Choosing the Recycle Bin needs a deliberate yes; otherwise the earlier choice comes back.
+fn originals_changed(dlg: HWND) {
+    let now = ui::selected(dlg, ID_ORIGINALS).min(2);
+    let before = ORIGINALS_BEFORE.load(Ordering::Relaxed);
+    if ui::ORIGINALS[now].1 == Originals::RecycleBin
+        && ui::ORIGINALS[before].1 != Originals::RecycleBin
+        && !ui::confirm_recycle(dlg)
+    {
+        ui::set_selected(dlg, ID_ORIGINALS, before);
+        return;
+    }
+    ORIGINALS_BEFORE.store(now, Ordering::Relaxed);
 }
 
 fn collect(dlg: HWND) -> Result<FolderRule, String> {
@@ -288,7 +313,7 @@ fn collect(dlg: HWND) -> Result<FolderRule, String> {
         .ok_or("no folder")?;
     r.enabled = ui::checked(dlg, ID_ENABLED);
     r.recursive = ui::checked(dlg, ID_RECURSIVE);
-    r.archive_original = ui::checked(dlg, ID_ARCHIVE_ORIGINAL);
+    r.set_originals(ui::ORIGINALS[ui::selected(dlg, ID_ORIGINALS).min(2)].1);
     // Known types follow the checkboxes; unusual extensions the user added by hand are kept.
     let known = ["png", "bmp", "jpg", "jpeg", "webp"];
     let mut ext: Vec<String> = r
@@ -369,6 +394,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         ui::set_text(hwnd, ID_DEST_TEXT, &p.display().to_string());
                     }
                 }
+                x if x == ID_ORIGINALS as usize && code == CB_SELCHANGE => {
+                    originals_changed(hwnd);
+                    update(hwnd)
+                }
                 x if (x == ID_DEST as usize || x == ID_NAME as usize) && code == CB_SELCHANGE => {
                     update(hwnd)
                 }
@@ -406,6 +435,11 @@ pub fn summary(r: &FolderRule) -> String {
     }
     if r.mode.is_some() || r.reduction_percent.is_some() {
         parts.push("own quality".into());
+    }
+    match r.originals() {
+        Originals::Keep => {}
+        Originals::Archive => parts.push("originals to Original folder".into()),
+        Originals::RecycleBin => parts.push("originals to Recycle Bin".into()),
     }
     if parts.is_empty() {
         r.path.clone()

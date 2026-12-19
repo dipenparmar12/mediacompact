@@ -103,6 +103,13 @@ reason in plain words). Select one or many rows (Ctrl+A, Shift, Ctrl) to:
 *Clear finished* empties the list of results; *Show* filters it. Closing the window never stops
 the work. *Compress Folder* opens the window by itself.
 
+**Originals.** By default MediaCompact never moves or deletes your pictures. In *Settings for this
+folder* (and in the *Compress folder* dialog) you can choose instead that, once a smaller copy is
+saved and checked, each original moves to an *Original* folder beside it, or goes to the Recycle
+Bin, where you can restore it. Choosing the Recycle Bin asks for confirmation. Originals are only
+moved after the copy is verified; if anything fails, or the drive has no Recycle Bin, the original
+stays where it is and the progress window says why.
+
 **Pause.** *Pause* pauses everything for 1, 5 or 10 minutes, until MediaCompact restarts, or until
 you resume. A timed pause ends by itself; *Until I resume* is remembered after a restart. The
 *Clipboard only*, *Watched folders only* and *Compress File and Folder only* submenus pause one

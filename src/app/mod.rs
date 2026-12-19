@@ -2,6 +2,7 @@
 //! power notifications; background threads run the queue, folder watchers and the IPC pipe.
 //! The message loop blocks in `GetMessageW`, so an idle app uses no CPU.
 
+pub mod batch_dialog;
 pub mod clipboard;
 pub mod icon;
 pub mod progress_ui;
@@ -321,15 +322,19 @@ impl App {
     /// Queues a Compress File or Folder batch. Its items show in the progress window, can be
     /// paused, reordered, removed or stopped there, and wait while batches are paused. Returns
     /// how many files were accepted (a file already waiting is not queued twice).
-    pub fn start_batch(&self, paths: Vec<PathBuf>, show_result: bool) -> usize {
+    /// `originals` overrides the folder setting for this batch (the Compress folder dialog).
+    pub fn start_batch(
+        &self,
+        paths: Vec<PathBuf>,
+        show_result: bool,
+        originals: Option<config::Originals>,
+    ) -> usize {
         let id = self.next_batch.fetch_add(1, Ordering::Relaxed) + 1;
         let mut accepted = 0;
         for p in paths {
-            if self
-                .queue
-                .push(Job::new(p, Origin::Batch { id }, Duration::ZERO))
-                == Push::Queued
-            {
+            let mut job = Job::new(p, Origin::Batch { id }, Duration::ZERO);
+            job.originals = originals;
+            if self.queue.push(job) == Push::Queued {
                 accepted += 1;
             }
         }

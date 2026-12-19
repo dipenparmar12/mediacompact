@@ -1,7 +1,7 @@
 use mediacompact::compression::OutFormat;
 use mediacompact::config::{
-    Config, Destination, Effort, FolderRule, MOD_ALT, MOD_CONTROL, MOD_SHIFT, Mode, parse_hotkey,
-    validate_suffix, validate_template,
+    Config, Destination, Effort, FolderRule, MOD_ALT, MOD_CONTROL, MOD_SHIFT, Mode, Originals,
+    parse_hotkey, validate_suffix, validate_template,
 };
 use mediacompact::storage::output::{destination_dir, is_own_output, output_name, publish};
 use std::fs;
@@ -316,4 +316,46 @@ fn publish_numbers_collisions_and_cleans_temp_files() {
     assert_eq!(fs::read(&b).unwrap(), b"two");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "temp file removed");
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn originals_default_to_kept_and_read_the_older_archive_flag() {
+    let keep: FolderRule = serde_json::from_str(r#"{"path": "D:\\Shots"}"#).unwrap();
+    assert_eq!(keep.originals(), Originals::Keep);
+    let old: FolderRule =
+        serde_json::from_str(r#"{"path": "D:\\Shots", "archive_original": true}"#).unwrap();
+    assert_eq!(old.originals(), Originals::Archive);
+    let new: FolderRule = serde_json::from_str(
+        r#"{"path": "D:\\Shots", "archive_original": true, "originals": "recycle_bin"}"#,
+    )
+    .unwrap();
+    assert_eq!(new.originals(), Originals::RecycleBin, "the newer key wins");
+}
+
+#[test]
+fn choosing_originals_keeps_the_older_flag_in_step() {
+    let mut r = FolderRule::new("D:\\Shots");
+    r.set_originals(Originals::RecycleBin);
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["originals"], "recycle_bin");
+    assert_eq!(
+        json["archive_original"], false,
+        "an older version reading this keeps the originals"
+    );
+    r.set_originals(Originals::Archive);
+    assert!(r.archive_original);
+    let plain = serde_json::to_value(FolderRule::new("D:\\Shots")).unwrap();
+    assert!(plain.get("originals").is_none(), "unset is not written");
+}
+
+#[test]
+fn only_an_archiving_rule_skips_its_original_folders() {
+    let mut r = FolderRule::new("D:\\Shots");
+    r.recursive = true;
+    let inside = Path::new("D:\\Shots\\Original\\a.png");
+    assert!(!r.in_excluded_dir(inside));
+    r.set_originals(Originals::Archive);
+    assert!(r.in_excluded_dir(inside));
+    r.set_originals(Originals::RecycleBin);
+    assert!(!r.in_excluded_dir(inside));
 }
