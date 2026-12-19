@@ -51,6 +51,7 @@ use windows_sys::Win32::UI::Controls::{
     LVCOLUMNW, LVITEMW, NMHDR, NMLISTVIEW, NMLVKEYDOWN,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW,
@@ -128,9 +129,19 @@ const ID_WATCH: i32 = 518;
 const ID_SUMMARY: i32 = 519;
 const ID_HEAD: i32 = 520;
 const ID_INTRO: i32 = 521;
+const ID_MIN_KB: i32 = 522;
+const ID_MAX_MB: i32 = 523;
+const ID_MIN_SAVE: i32 = 524;
+const ID_WORKERS: i32 = 525;
+const ID_TIMEOUT: i32 = 526;
+/// The most pictures offered at once (the settings file allows up to 16).
+const MAX_AT_ONCE: u32 = 8;
 /// Controls that belong to the settings group (enabled only while a folder is selected).
-const GROUP_CONTROLS: [i32; 13] = [
+const GROUP_CONTROLS: [i32; 16] = [
     ID_RECURSIVE,
+    ID_MIN_KB,
+    ID_MAX_MB,
+    ID_MIN_SAVE,
     ID_QUALITY,
     ID_FORMAT,
     ID_EFFORT,
@@ -149,7 +160,7 @@ const WM_COUNTED: u32 = super::WM_APP + 20;
 const WM_ASK_FOLDERS: u32 = super::WM_APP + 21;
 
 const CLIENT_W: i32 = 760;
-const CLIENT_H: i32 = 650;
+const CLIENT_H: i32 = 680;
 
 // Common-control messages and flags.
 const LVM_FIRST: u32 = 0x1000;
@@ -324,7 +335,7 @@ pub fn open(app: &Arc<App>, folders: Vec<PathBuf>) {
             1,
             icon,
         );
-        build(hwnd, dpi);
+        build(hwnd, dpi, &app.engine.config());
         DragAcceptFiles(hwnd, 1);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -337,7 +348,7 @@ pub fn open(app: &Arc<App>, folders: Vec<PathBuf>) {
     }
 }
 
-fn build(hwnd: HWND, dpi: u32) {
+fn build(hwnd: HWND, dpi: u32, cfg: &Config) {
     let font = ui::message_font(dpi);
     let head = ui::headline_font(dpi);
     FONT.store(font as isize, Ordering::Relaxed);
@@ -366,7 +377,7 @@ fn build(hwnd: HWND, dpi: u32) {
         "",
         LVS_REPORT | LVS_SHOWSELALWAYS | WS_TABSTOP,
         WS_EX_CLIENTEDGE,
-        (16, 80, 728, 160),
+        (16, 80, 728, 130),
         ID_LIST,
     );
     // SAFETY: list-view setup on our own control; column texts outlive each call.
@@ -392,7 +403,7 @@ fn build(hwnd: HWND, dpi: u32) {
             SendMessageW(list, LVM_INSERTCOLUMNW, i, (&raw const col) as isize);
         }
     }
-    b.y = 248;
+    b.y = 218;
     b.button(16, 120, "Add folders...", ID_ADD, false);
     b.button(144, 90, "Remove", ID_REMOVE, false);
     b.button(532, 212, "Use these settings for all", ID_ALL, false);
@@ -402,12 +413,12 @@ fn build(hwnd: HWND, dpi: u32) {
         "Settings",
         BS_GROUPBOX,
         0,
-        (16, 286, 728, 314),
+        (16, 252, 728, 340),
         ID_GROUP,
     );
-    b.y = 310;
+    b.y = 274;
     b.check(32, 400, "Include sub-folders", ID_RECURSIVE, false);
-    b.y += 30;
+    b.y += 28;
     b.label_at(32, 130, "Quality");
     b.combo(170, 420, ID_QUALITY, &rules::quality_items(), 0);
     b.y += 30;
@@ -422,6 +433,21 @@ fn build(hwnd: HWND, dpi: u32) {
         .chain(EFFORTS.iter().map(|e| e.0))
         .collect();
     b.combo(170, 420, ID_EFFORT, &efforts, 0);
+    b.y += 30;
+    // Which pictures are worth it: empty boxes use the app's defaults, shown inside them.
+    let e = &cfg.eligibility;
+    b.label_at(32, 130, "Skip pictures");
+    b.label_at(170, 50, "under");
+    cue(b.edit(220, 64, "", ID_MIN_KB, true, 0), e.min_input_kb);
+    b.label_at(290, 70, "KB or over");
+    cue(b.edit(362, 56, "", ID_MAX_MB, true, 0), e.max_input_mb);
+    b.label_at(424, 26, "MB");
+    b.label_at(470, 150, "Keep copies smaller by");
+    cue(
+        b.edit(622, 44, "", ID_MIN_SAVE, true, 0),
+        e.min_savings_percent,
+    );
+    b.label_at(670, 60, "% or more");
     b.y += 34;
     b.label_at(32, 130, "Save copies");
     b.combo(170, 250, ID_DEST, &DESTS, 0);
@@ -436,9 +462,9 @@ fn build(hwnd: HWND, dpi: u32) {
     b.combo(170, 250, ID_ORIGINALS, &ui::ORIGINALS, 0);
     b.edit(428, 214, "", ID_ORIGINALS_TEXT, false, 0);
     b.button(650, 80, "Browse...", ID_ORIGINALS_BROWSE, false);
-    b.y += 30;
-    b.note(170, 560, 34, "", ID_ORIGINALS_NOTE);
-    b.y += 40;
+    b.y += 28;
+    b.note(170, 560, 32, "", ID_ORIGINALS_NOTE);
+    b.y += 34;
     b.check(
         32,
         690,
@@ -446,17 +472,48 @@ fn build(hwnd: HWND, dpi: u32) {
         ID_WATCH,
         false,
     );
+
+    // How hard MediaCompact works, for everything it compresses (the same as in Settings).
+    b.y = 604;
+    b.label_at(16, 140, "For all compressing:");
+    let at_once: Vec<String> = (1..=MAX_AT_ONCE)
+        .map(|n| match n {
+            1 => "1 picture at a time".to_string(),
+            n => format!("{n} pictures at a time"),
+        })
+        .collect();
+    let at_once: Vec<&str> = at_once.iter().map(String::as_str).collect();
+    let workers = (cfg.resources.workers.clamp(1, MAX_AT_ONCE) - 1) as usize;
+    b.combo(160, 190, ID_WORKERS, &at_once, workers);
+    b.label_at(366, 170, "Give up on a picture after");
+    b.edit(
+        540,
+        56,
+        &cfg.resources.timeout_seconds.to_string(),
+        ID_TIMEOUT,
+        true,
+        0,
+    );
+    b.label_at(602, 70, "seconds");
     b.child(
         "STATIC",
         "",
         SS_NOPREFIX | SS_ENDELLIPSIS,
         0,
-        (16, 618, 470, 20),
+        (16, 648, 470, 20),
         ID_SUMMARY,
     );
-    b.y = 612;
+    b.y = 642;
     b.button(494, 150, "Start compressing", IDOK, true);
     b.button(652, 92, "Cancel", IDCANCEL, false);
+}
+
+/// Shows the default inside an empty number box ("100 (default)").
+fn cue(edit: HWND, default: u32) {
+    const EM_SETCUEBANNER: u32 = 0x1501;
+    let t = win::wide(format!("{default}"));
+    // SAFETY: the edit copies the text; TRUE keeps it shown while the box has focus.
+    unsafe { SendMessageW(edit, EM_SETCUEBANNER, 1, t.as_ptr() as isize) };
 }
 
 fn list(hwnd: HWND) -> HWND {
@@ -537,6 +594,9 @@ fn settings_summary(e: &Entry) -> String {
                     .to_string(),
             );
         }
+    }
+    if r.min_input_kb.is_some() || r.max_input_mb.is_some() || r.min_savings_percent.is_some() {
+        parts.push("own size limits".into());
     }
     match &r.destination {
         Destination::Same => {}
@@ -752,6 +812,10 @@ fn show_selection(hwnd: HWND) {
             .and_then(|f| EFFORTS.iter().position(|x| x.1 == f))
             .map_or(0, |i| i + 1),
     );
+    let opt = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
+    ui::set_text(hwnd, ID_MIN_KB, &opt(r.min_input_kb));
+    ui::set_text(hwnd, ID_MAX_MB, &opt(r.max_input_mb));
+    ui::set_text(hwnd, ID_MIN_SAVE, &opt(r.min_savings_percent));
     ui::set_selected(hwnd, ID_DEST, rules::destination_index(&r.destination));
     let dest_text = match &r.destination {
         Destination::Same => String::new(),
@@ -805,6 +869,7 @@ enum Part {
     Quality,
     Format,
     Effort,
+    Limits,
     Copies,
     Name,
     Originals,
@@ -817,6 +882,7 @@ fn part_of(id: i32) -> Part {
         ID_QUALITY => Part::Quality,
         ID_FORMAT => Part::Format,
         ID_EFFORT => Part::Effort,
+        ID_MIN_KB | ID_MAX_MB | ID_MIN_SAVE => Part::Limits,
         ID_DEST | ID_DEST_TEXT => Part::Copies,
         ID_NAME | ID_NAME_TEXT => Part::Name,
         ID_ORIGINALS | ID_ORIGINALS_TEXT => Part::Originals,
@@ -854,6 +920,12 @@ fn read_into(hwnd: HWND, r: &mut FolderRule, part: Part) {
             0 => None,
             i => EFFORTS.get(i - 1).map(|e| e.1),
         };
+    }
+    if want(Part::Limits) {
+        let num = |id| text(hwnd, id).trim().parse::<u32>().ok();
+        r.min_input_kb = num(ID_MIN_KB);
+        r.max_input_mb = num(ID_MAX_MB);
+        r.min_savings_percent = num(ID_MIN_SAVE);
     }
     if want(Part::Copies) {
         let dest = text(hwnd, ID_DEST_TEXT).trim().to_string();
@@ -1144,33 +1216,53 @@ fn start(hwnd: HWND, app: &Arc<App>) {
         );
         return;
     }
-    // Watching: add the folder, or give a watched folder these settings.
-    let to_watch: Vec<FolderRule> = ticked
-        .iter()
-        .filter(|t| t.1)
-        .map(|t| FolderRule {
+    // Settings that are saved: watching (add the folder, or give a watched folder these
+    // settings) and how many pictures run at once and for how long.
+    let timeout = text(hwnd, ID_TIMEOUT).trim().parse::<u32>().unwrap_or(0);
+    if !(5..=3600).contains(&timeout) {
+        // SAFETY: focusing our own control.
+        unsafe { SetFocus(ctl(hwnd, ID_TIMEOUT)) };
+        win::message_box(
+            hwnd,
+            "Give each picture between 5 and 3600 seconds.",
+            "Compress folders",
+            win::MB_ICONWARNING,
+        );
+        return;
+    }
+    let current = app.engine.config();
+    let mut cfg = (*current).clone();
+    let mut changed = false;
+    for t in ticked.iter().filter(|t| t.1) {
+        let r = FolderRule {
             enabled: true,
             ..t.0.clone()
-        })
-        .collect();
-    if !to_watch.is_empty() {
-        let mut cfg = (*app.engine.config()).clone();
-        for r in &to_watch {
-            match cfg
-                .folders
-                .iter_mut()
-                .find(|f| f.path.eq_ignore_ascii_case(&r.path))
-            {
-                Some(f) => *f = r.clone(),
-                None => cfg.folders.push(r.clone()),
-            }
+        };
+        match cfg
+            .folders
+            .iter_mut()
+            .find(|f| f.path.eq_ignore_ascii_case(&r.path))
+        {
+            Some(f) => *f = r,
+            None => cfg.folders.push(r),
         }
+        changed = true;
+    }
+    let workers = ui::selected(hwnd, ID_WORKERS) as u32 + 1;
+    if workers != cfg.resources.workers || timeout != cfg.resources.timeout_seconds {
+        cfg.resources.workers = workers;
+        cfg.resources.timeout_seconds = timeout;
+        changed = true;
+    }
+    if changed {
         match cfg.validate().and_then(|()| cfg.save(&app.cfg_path)) {
             Ok(()) => app.apply_config(cfg),
             Err(e) => {
                 win::message_box(
                     hwnd,
-                    &format!("Watching could not be set up, so nothing has started yet:\n\n{e}"),
+                    &format!(
+                        "These settings could not be saved, so nothing has started yet:\n\n{e}"
+                    ),
                     "Compress folders",
                     win::MB_ICONWARNING,
                 );
@@ -1342,6 +1434,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     apply(hwnd, part_of(x as i32))
                 }
                 x if (x == ID_DEST_TEXT as usize
+                    || x == ID_MIN_KB as usize
+                    || x == ID_MAX_MB as usize
+                    || x == ID_MIN_SAVE as usize
                     || x == ID_NAME_TEXT as usize
                     || x == ID_ORIGINALS_TEXT as usize)
                     && code == EN_CHANGE =>

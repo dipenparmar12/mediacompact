@@ -76,7 +76,8 @@ struct SlotGuard<'a>(&'a Slots);
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
         *self.0.in_use.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        self.0.cv.notify_one();
+        // All waiters re-check: one of them may have been stopped and will leave instead.
+        self.0.cv.notify_all();
     }
 }
 
@@ -96,6 +97,9 @@ pub struct Engine {
     /// re-queuing work whose history entry was evicted by the bounded index. Capped, and cleared
     /// when a rescan finds nothing new.
     handled: Mutex<std::collections::HashSet<u64>>,
+    /// Files the user stopped before their worker started (waiting for a free slot, for the file
+    /// to settle, or between retries). Their job ends as "cancelled" at the next check.
+    stops: Mutex<std::collections::HashSet<PathBuf>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -124,6 +128,7 @@ impl Engine {
             last_error: Mutex::new(None),
             started: Instant::now(),
             handled: Mutex::new(Default::default()),
+            stops: Mutex::new(Default::default()),
         })
     }
 
@@ -145,9 +150,35 @@ impl Engine {
         self.registry.cancel_all();
     }
 
-    /// Stops the worker compressing this file, if one is running. Its report says "cancelled".
+    /// Stops this file's job. A running worker is ended at once; a job that has not reached its
+    /// worker yet (waiting for a free slot, or for the file to settle) ends at its next check.
+    /// Either way its report says "cancelled". Returns whether a worker was running.
     pub fn cancel(&self, path: &Path) -> bool {
-        self.registry.cancel(path)
+        if self.registry.cancel(path) {
+            return true;
+        }
+        lock(&self.stops).insert(path.to_path_buf());
+        // Wake jobs waiting for a slot, so a stopped one leaves without waiting its turn.
+        let _g = lock(&self.slots.in_use);
+        self.slots.cv.notify_all();
+        false
+    }
+
+    /// A file was queued again: an old stop request for it no longer applies.
+    pub fn forget_stop(&self, path: &Path) {
+        lock(&self.stops).remove(path);
+    }
+
+    fn take_stop(&self, path: &Path) -> bool {
+        lock(&self.stops).remove(path)
+    }
+
+    fn stopped(&self, job: &Job) -> Outcome {
+        self.finish(
+            job,
+            Report::with(&job.path, "cancelled", "stopped by you"),
+            None,
+        )
     }
 
     pub fn cache_dir(&self) -> PathBuf {
@@ -170,13 +201,17 @@ impl Engine {
         lock(&self.suspended).clone()
     }
 
-    fn acquire(&self) -> SlotGuard<'_> {
+    /// Waits for a free worker slot. `None` if the user stopped `path` meanwhile.
+    fn acquire(&self, path: &Path) -> Option<SlotGuard<'_>> {
         let mut n = lock(&self.slots.in_use);
         while *n >= self.config().resources.workers as usize {
+            if lock(&self.stops).contains(path) {
+                return None;
+            }
             n = self.slots.cv.wait(n).unwrap_or_else(|e| e.into_inner());
         }
         *n += 1;
-        SlotGuard(&self.slots)
+        Some(SlotGuard(&self.slots))
     }
 
     fn effective(&self, job: &Job, ov: &Overrides) -> (Config, Option<crate::config::FolderRule>) {
@@ -217,6 +252,9 @@ impl Engine {
 
     pub fn run_job(&self, job: &mut Job, ov: &Overrides) -> Outcome {
         let path = job.path.clone();
+        if self.take_stop(&path) {
+            return self.stopped(job);
+        }
         let base = self.config();
         let (mut cfg, rule) = self.effective(job, ov);
 
@@ -378,7 +416,13 @@ impl Engine {
             }
         }
         let mut report = {
-            let _slot = self.acquire();
+            let Some(_slot) = self.acquire(&path) else {
+                self.take_stop(&path);
+                return self.stopped(job);
+            };
+            if self.take_stop(&path) {
+                return self.stopped(job);
+            }
             worker::run(
                 &Request {
                     path: path.clone(),

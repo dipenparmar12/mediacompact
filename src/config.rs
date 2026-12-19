@@ -898,6 +898,19 @@ impl Config {
             if let Some(r) = f.reduction_percent {
                 in_range("reduction_percent", r, 1, 90).map_err(|e| at(&e))?;
             }
+            if f.max_input_mb.is_some_and(|m| !(1..=1024).contains(&m)) {
+                return Err(at("Skip pictures over: use 1 to 1024 MB"));
+            }
+            if f.min_savings_percent.is_some_and(|p| p > 90) {
+                return Err(at("Keep copies smaller by: use 0 to 90%"));
+            }
+            if let (Some(min), Some(max)) = (f.min_input_kb, f.max_input_mb)
+                && u64::from(min) >= u64::from(max) * 1024
+            {
+                return Err(at(
+                    "The smallest size to compress must be below the largest",
+                ));
+            }
             if !f.template.is_empty() {
                 validate_template(&f.template).map_err(|e| at(&e))?;
             }

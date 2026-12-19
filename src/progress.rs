@@ -87,6 +87,8 @@ pub struct Item {
     pub state: State,
     /// The user asked to stop it while it was running.
     pub stop_requested: bool,
+    /// The user removed it while it was running: its row goes once it has stopped.
+    pub remove_when_done: bool,
 }
 
 impl Item {
@@ -170,7 +172,12 @@ struct Inner {
     batch: Totals,
     failures_in_a_row: usize,
     attention_seen: bool,
+    /// The newest finished items, kept apart from the list so that clearing the list (or a new
+    /// batch replacing it) leaves the tray's Recent menu alone.
+    recent: std::collections::VecDeque<Item>,
 }
+
+const RECENT: usize = 10;
 
 #[derive(Default)]
 pub struct Tracker {
@@ -238,6 +245,13 @@ impl Tracker {
                 s.batch = Totals::default();
                 s.batch_start = Some(Instant::now());
                 s.batch_end = None;
+                // A new Compress Files or Folders run starts on a clean list: the results of the
+                // last one (stopped ones included) make way. Watched folders and the clipboard add
+                // to the list instead, since their results arrive one at a time.
+                if area == Area::Batches {
+                    s.items.retain(|i| !i.is_done());
+                    s.failures_in_a_row = 0;
+                }
             }
             s.batch.total += 1;
             s.next_id += 1;
@@ -250,6 +264,7 @@ impl Tracker {
                 size,
                 state: State::Waiting,
                 stop_requested: false,
+                remove_when_done: false,
             });
         });
     }
@@ -282,6 +297,16 @@ impl Tracker {
                 if s.idle() {
                     s.batch_end = Some(Instant::now());
                 }
+            }
+        });
+    }
+
+    /// Marks a running item as asked to stop and to leave the list once it has.
+    pub fn remove_when_stopped(&self, path: &Path) {
+        self.with(|s| {
+            if let Some(i) = s.find_open(path) {
+                i.stop_requested = true;
+                i.remove_when_done = true;
             }
         });
     }
@@ -327,7 +352,13 @@ impl Tracker {
                 s.failures_in_a_row = 0;
             }
             item.state = State::Done { outcome, took };
-            s.items.push(item);
+            s.recent.push_back(item.clone());
+            if s.recent.len() > RECENT {
+                s.recent.pop_front();
+            }
+            if !item.remove_when_done {
+                s.items.push(item);
+            }
             if s.idle() {
                 s.batch_end = Some(Instant::now());
             }
@@ -393,13 +424,7 @@ impl Tracker {
     /// The newest finished items, newest first.
     pub fn recent(&self, n: usize) -> Vec<Item> {
         let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        s.items
-            .iter()
-            .rev()
-            .filter(|i| i.is_done())
-            .take(n)
-            .cloned()
-            .collect()
+        s.recent.iter().rev().take(n).cloned().collect()
     }
 }
 

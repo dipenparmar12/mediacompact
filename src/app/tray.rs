@@ -61,6 +61,12 @@ const ID_PROGRESS: usize = 1010;
 /// Recent results: `ID_RECENT_BASE + i` shows the i-th newest in its folder.
 const ID_RECENT_BASE: usize = 1200;
 const RECENT_COUNT: usize = 5;
+/// Watched folders: `ID_WATCHED_BASE + i` stops watching the i-th one (after a yes).
+const ID_WATCHED_BASE: usize = 1300;
+const WATCHED_MAX: usize = 40;
+const ID_WATCHED_END: usize = ID_WATCHED_BASE + WATCHED_MAX;
+const ID_WATCH_ADD: usize = 1011;
+const ID_WATCH_MANAGE: usize = 1012;
 const HOTKEY_ID: i32 = 1;
 const MOD_NOREPEAT: u32 = 0x4000;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
@@ -253,6 +259,7 @@ fn show_menu(app: &Arc<App>) {
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         item(MF_STRING, ID_FILE, "Compress Files...");
         item(MF_STRING, ID_FOLDER, "Compress Folders...");
+        item(MF_POPUP, watched_menu(app) as usize, "Watched Folders");
         item(MF_STRING, ID_COPY_IMAGE, "Copy Latest Optimized Image");
         item(MF_STRING, ID_COPY_PATH, "Copy Latest File Path");
         item(MF_STRING, ID_OPEN_OUT, "Open Output Folder");
@@ -439,6 +446,58 @@ fn recent_items(app: &App) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// The Watched Folders submenu: each watched folder (click to stop watching it), and the ways
+/// to add one or change their settings.
+unsafe fn watched_menu(app: &App) -> HMENU {
+    // SAFETY: standard menu construction; the parent menu owns and destroys it.
+    unsafe {
+        let menu = CreatePopupMenu();
+        let add = |flags: u32, id: usize, text: &str| {
+            let w = win::wide(text.replace('&', "&&"));
+            AppendMenuW(menu, flags, id, w.as_ptr());
+        };
+        let cfg = app.engine.config();
+        if cfg.folders.is_empty() {
+            add(MF_STRING | MF_GRAYED | MF_DISABLED, 0, "No folders watched");
+        } else {
+            add(
+                MF_STRING | MF_GRAYED | MF_DISABLED,
+                0,
+                "Click a folder to stop watching it:",
+            );
+        }
+        for (i, r) in cfg.folders.iter().take(WATCHED_MAX).enumerate() {
+            let label = if r.enabled {
+                r.path.clone()
+            } else {
+                format!("{} (turned off)", r.path)
+            };
+            add(MF_STRING, ID_WATCHED_BASE + i, &label);
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        add(MF_STRING, ID_WATCH_ADD, "Watch a Folder...");
+        add(MF_STRING, ID_WATCH_MANAGE, "Folder Settings...");
+        menu
+    }
+}
+
+/// Adds or removes a watched folder and saves the settings file at once.
+fn change_watched(app: &Arc<App>, change: impl FnOnce(&mut Vec<crate::config::FolderRule>)) {
+    let mut cfg = (*app.engine.config()).clone();
+    change(&mut cfg.folders);
+    match cfg.validate().and_then(|()| cfg.save(&app.cfg_path)) {
+        Ok(()) => app.apply_config(cfg),
+        Err(e) => {
+            win::message_box(
+                app.hwnd(),
+                &format!("The watched folders could not be changed:\n\n{e}"),
+                "MediaCompact",
+                win::MB_ICONWARNING,
+            );
+        }
+    }
+}
+
 /// The Recent submenu: the last few results, and the way to see all of them.
 unsafe fn recent_menu(app: &App) -> HMENU {
     // SAFETY: standard menu construction; the parent menu owns and destroys it.
@@ -487,6 +546,41 @@ fn on_command(app: &Arc<App>, id: usize) {
             }
         }
         ID_FOLDER => compress_ui::open(app, Vec::new()),
+        // While Settings is open its own list is the one being edited: changes go there.
+        ID_WATCH_ADD | ID_WATCH_MANAGE | ID_WATCHED_BASE..ID_WATCHED_END if settings::is_open() => {
+            settings::open_folders(app)
+        }
+        ID_WATCH_MANAGE => settings::open_folders(app),
+        ID_WATCH_ADD => {
+            if let Some(dir) = picker::folder(hwnd, picker::Purpose::WatchFolder, None) {
+                let path = dir.display().to_string();
+                change_watched(app, |folders| {
+                    if !folders.iter().any(|f| f.path.eq_ignore_ascii_case(&path)) {
+                        folders.push(crate::config::FolderRule::new(path));
+                    }
+                });
+            }
+        }
+        ID_WATCHED_BASE..ID_WATCHED_END => {
+            let Some(path) = app
+                .engine
+                .config()
+                .folders
+                .get(id - ID_WATCHED_BASE)
+                .map(|r| r.path.clone())
+            else {
+                return;
+            };
+            if win::ask(
+                hwnd,
+                &format!(
+                    "Stop watching this folder?\n\n{path}\n\nIts pictures and the copies already made stay as they are."
+                ),
+                "Watched Folders",
+            ) {
+                change_watched(app, |folders| folders.retain(|f| f.path != path));
+            }
+        }
         ID_COPY_IMAGE => copy_latest(app, false),
         ID_COPY_PATH => copy_latest(app, true),
         ID_OPEN_OUT => match app

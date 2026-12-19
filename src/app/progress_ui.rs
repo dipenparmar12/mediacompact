@@ -101,10 +101,6 @@ struct Row {
 }
 
 impl Row {
-    fn is_done(&self) -> bool {
-        !matches!(self.kind, Kind::Waiting | Kind::Running)
-    }
-
     /// Worth running again: it did not produce a result for a reason that may pass.
     fn retryable(&self) -> bool {
         matches!(self.kind, Kind::Failed | Kind::Stopped | Kind::Skipped)
@@ -828,7 +824,7 @@ fn update_buttons(hwnd: HWND) {
     ui::enable(
         hwnd,
         ID_REMOVE as i32,
-        any(|r| r.kind == Kind::Waiting || r.is_done()),
+        !rows.is_empty(), // waiting, running (stopped first) and finished rows can all go
     );
     ui::enable(hwnd, ID_RETRY as i32, any(|r| r.retryable()));
 }
@@ -862,12 +858,13 @@ fn run_next(hwnd: HWND, last: bool) {
     refresh_if_open();
 }
 
-/// Removes the selection: waiting items leave the queue, finished rows leave the list. Running
-/// items are left alone (Stop is the action for them).
+/// Removes the selection: waiting items leave the queue, running items are stopped and leave
+/// the list once stopped, finished rows leave the list.
 fn remove(hwnd: HWND) {
     let app = super::app();
     let sel = selection(hwnd);
     let waiting = paths_of(&sel, |k| k == Kind::Waiting);
+    let running = paths_of(&sel, |k| k == Kind::Running);
     let done: Vec<u64> = sel
         .iter()
         .filter(|s| !matches!(s.1, Kind::Waiting | Kind::Running))
@@ -875,6 +872,9 @@ fn remove(hwnd: HWND) {
         .collect();
     if !waiting.is_empty() {
         app.remove_waiting(&waiting);
+    }
+    if !running.is_empty() {
+        app.remove_running(&running);
     }
     if !done.is_empty() {
         app.progress.clear_finished(Some(&done));
@@ -952,9 +952,6 @@ fn copy_paths(hwnd: HWND) {
 fn context_menu(hwnd: HWND, at: POINT) {
     let sel = selection(hwnd);
     let has = |k: Kind| sel.iter().any(|s| s.1 == k);
-    let done = sel
-        .iter()
-        .any(|s| !matches!(s.1, Kind::Waiting | Kind::Running));
     let retry = sel
         .iter()
         .any(|s| matches!(s.1, Kind::Failed | Kind::Stopped | Kind::Skipped));
@@ -976,7 +973,7 @@ fn context_menu(hwnd: HWND, at: POINT) {
         add(has(Kind::Waiting), CM_RUN_NEXT, "Run next");
         add(has(Kind::Waiting), CM_RUN_LAST, "Run last");
         add(has(Kind::Running), CM_STOP, "Stop");
-        add(has(Kind::Waiting) || done, CM_REMOVE, "Remove\tDel");
+        add(!sel.is_empty(), CM_REMOVE, "Remove\tDel");
         add(retry, CM_RETRY, "Retry");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(!sel.is_empty(), CM_COPY, "Copy path");

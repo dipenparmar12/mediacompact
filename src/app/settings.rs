@@ -147,6 +147,22 @@ const RESPONSES: [(&str, ResponseStyle); 3] = [
     ("The reply is the image itself", ResponseStyle::Binary),
 ];
 
+/// Opens Settings on the Folders tab (the list of watched folders).
+pub fn open_folders(app: &Arc<App>) {
+    open(app);
+    let h = SETTINGS.load(Ordering::Relaxed);
+    if h != 0 {
+        const TCM_SETCURSEL: u32 = 0x130C;
+        // SAFETY: selecting a tab of our own window, then showing its controls.
+        unsafe { SendMessageW(ctl(h as HWND, ID_TABS), TCM_SETCURSEL, 1, 0) };
+        show_page(1);
+    }
+}
+
+pub fn is_open() -> bool {
+    SETTINGS.load(Ordering::Relaxed) != 0
+}
+
 pub fn open(app: &Arc<App>) {
     let existing = SETTINGS.load(Ordering::Relaxed);
     if existing != 0 {
@@ -869,11 +885,36 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 ID_REMOVE => {
                     // SAFETY: plain query of the list selection.
                     let sel = unsafe { SendMessageW(ctl(hwnd, ID_FOLDERS), LB_GETCURSEL, 0, 0) };
-                    let mut rules = RULES.lock().unwrap_or_else(|e| e.into_inner());
-                    if sel >= 0 && (sel as usize) < rules.len() {
-                        rules.remove(sel as usize);
-                        drop(rules);
-                        refresh_list(hwnd, None);
+                    let path = RULES
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(sel.max(0) as usize)
+                        .filter(|_| sel >= 0)
+                        .map(|r| r.path.clone());
+                    match path {
+                        None => win::info(
+                            hwnd,
+                            "Select the folder to stop watching in the list first.",
+                            "Remove folder",
+                        ),
+                        Some(path)
+                            if win::ask(
+                                hwnd,
+                                &format!(
+                                    "Stop watching this folder?\n\n{path}\n\nIts pictures and the copies already made stay as they are. The change is kept when you press Save."
+                                ),
+                                "Remove folder",
+                            ) =>
+                        {
+                            let mut rules = RULES.lock().unwrap_or_else(|e| e.into_inner());
+                            if (sel as usize) < rules.len() {
+                                rules.remove(sel as usize);
+                            }
+                            let next = (sel as usize).min(rules.len().saturating_sub(1));
+                            drop(rules);
+                            refresh_list(hwnd, Some(next));
+                        }
+                        Some(_) => {}
                     }
                 }
                 ID_FOLDER_SETTINGS => edit_folder(hwnd),
