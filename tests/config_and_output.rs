@@ -424,7 +424,7 @@ fn where_originals_go_round_trips_through_the_settings_file() {
     });
     let json = serde_json::to_string(&r).unwrap();
     assert!(
-        json.contains(r#""archive_to":{"type":"folder","path":"E:\\\\Before"}"#),
+        json.contains(r#""archive_to":{"type":"folder","path":"E:\\Before"}"#),
         "{json}"
     );
     let back: FolderRule = serde_json::from_str(&json).unwrap();
