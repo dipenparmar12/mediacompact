@@ -619,13 +619,9 @@ fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
     }
     let is_clip = matches!(job.origin, Origin::Clipboard { .. });
     match rep.status.as_str() {
-        // Only the clipboard gets a per-picture notice: the user just copied and may paste now.
-        // Folder and batch results are in the progress window and the tray's Recent menu.
+        // Only compressed clipboard pictures get a per-picture notice (with preview): skipped
+        // captures stay quiet, and folder/batch results are in the progress window and Recent menu.
         "compressed" if is_clip => notify_optimized(app, rep, ready_as_file),
-        "skipped" if ready_as_file => app.notify(
-            "Clipboard image ready",
-            "Press Ctrl+V in a folder to paste the file.",
-        ),
         "error" if !matches!(job.origin, Origin::Batch { .. }) => {
             let name = Path::new(&rep.source)
                 .file_name()
