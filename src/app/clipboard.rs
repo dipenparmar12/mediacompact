@@ -1,6 +1,9 @@
 //! Clipboard integration. Updates arrive through `AddClipboardFormatListener` (no polling).
-//! Only image formats are ever opened; text and other data are ignored without reading them.
-//! Bounded retries handle a clipboard locked by another program.
+//! Only copies that carry an image format are opened. A copy that is really data (spreadsheet
+//! cells, a CSV block, rich text) is left alone even when it also carries a picture: Excel puts
+//! a picture of the selected cells beside the data, and Windows synthesizes `CF_DIB` from it.
+//! Plain text is read only in that mixed case, only to tell a table from a single line such as
+//! an image URL, and is never logged. Bounded retries handle a clipboard locked by another program.
 
 use super::{App, win};
 use crate::queue::{Job, Origin};
@@ -27,6 +30,20 @@ const CF_DIB: u32 = 8;
 const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 const CF_UNICODETEXT: u32 = 13;
+const CF_SYLK: u32 = 4;
+const CF_DIF: u32 = 5;
+/// Registered formats that only spreadsheets and document editors put on the clipboard. Their
+/// presence means the user copied data, whatever picture comes with it.
+const DATA_FORMAT_NAMES: [&str; 6] = [
+    "Csv",
+    "XML Spreadsheet",
+    "Biff12",
+    "Biff8",
+    "Biff5",
+    "Rich Text Format",
+];
+/// Largest plain-text block read to decide whether a mixed copy is a table.
+const MAX_TEXT_PROBE: usize = 4 * 1024 * 1024;
 /// Pauses between attempts to open a busy clipboard: 5 tries, about 150 ms in total.
 const OPEN_BACKOFF_MS: [u64; 5] = [10, 20, 40, 80, 0];
 
@@ -155,6 +172,48 @@ fn has_image_formats() -> bool {
     }
 }
 
+/// True when the copy carries a spreadsheet or rich-document format (checked without opening).
+fn has_data_formats() -> bool {
+    // SAFETY: availability checks need no open clipboard; names are NUL-terminated.
+    unsafe {
+        IsClipboardFormatAvailable(CF_SYLK) != 0
+            || IsClipboardFormatAvailable(CF_DIF) != 0
+            || DATA_FORMAT_NAMES.iter().any(|name| {
+                let wide = win::wide(name);
+                let format = RegisterClipboardFormatW(wide.as_ptr());
+                format != 0 && IsClipboardFormatAvailable(format) != 0
+            })
+    }
+}
+
+/// Whether copied plain text holds table data rather than a single value such as an image URL:
+/// any tab (cells copied from a spreadsheet are tab-separated), or two or more non-empty lines
+/// (rows of a CSV file).
+pub fn looks_tabular(text: &str) -> bool {
+    text.contains('\t')
+        || text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .nth(1)
+            .is_some()
+}
+
+/// Decodes a `CF_UNICODETEXT` block (UTF-16, NUL-terminated).
+fn utf16_text(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn left_alone_as_data() {
+    log::info(
+        "clipboard: copy left unchanged because it holds table or text data, not only a picture",
+    );
+}
+
 fn has_files() -> bool {
     // SAFETY: availability check only.
     unsafe { IsClipboardFormatAvailable(CF_HDROP) != 0 }
@@ -184,6 +243,10 @@ pub fn on_update(app: &Arc<App>) {
     if !has_image_formats() && !has_files() {
         return; // text, URLs and everything else are ignored and never read
     }
+    if has_image_formats() && has_data_formats() {
+        left_alone_as_data(); // spreadsheet cells come with a picture of the selection
+        return;
+    }
     let app = app.clone();
     let _ = std::thread::Builder::new()
         .name("clipboard".into())
@@ -197,6 +260,8 @@ const READ_RETRY_MS: [u64; 4] = [50, 150, 400, 1000];
 enum Grab {
     Picture(Image, u32),
     Files(Vec<PathBuf>),
+    /// The picture came with table text; the copy is data and stays untouched.
+    Data,
     /// Image data is advertised but not (fully) readable yet.
     NotReady(u32),
     Nothing,
@@ -209,6 +274,26 @@ fn grab(hwnd: HWND, seq: u32, max: usize) -> Option<Grab> {
         return Some(Grab::Nothing);
     }
     let mut unreadable = false;
+    // SAFETY: the clipboard is open and the format is checked before reading.
+    unsafe {
+        if has_data_formats() {
+            return Some(Grab::Data);
+        }
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if !h.is_null() && GlobalSize(h) > MAX_TEXT_PROBE {
+                return Some(Grab::Data); // a text block this large is data, not a caption
+            }
+            match read_global(h, MAX_TEXT_PROBE, &mut unreadable) {
+                Some(b) if looks_tabular(&utf16_text(&b)) => return Some(Grab::Data),
+                None if unreadable => {
+                    return Some(Grab::NotReady(GetClipboardSequenceNumber()));
+                }
+                // A single line, such as the image URL a browser adds: the picture is the copy.
+                _ => {}
+            }
+        }
+    }
     // SAFETY: the clipboard is open, and each format is checked before reading. Reading a
     // delayed format can itself advance the sequence number, so record it after the read.
     unsafe {
@@ -263,6 +348,10 @@ fn capture(app: &Arc<App>, mut seq: u32) {
     let (picture, files) = match result {
         Grab::Picture(p, captured_seq) => (Some((p, captured_seq)), Vec::new()),
         Grab::Files(f) => (None, f),
+        Grab::Data => {
+            left_alone_as_data();
+            return;
+        }
         Grab::NotReady(_) => {
             log::warn("clipboard image never became readable; skipped");
             return;
@@ -485,4 +574,33 @@ pub fn replace_image(
         (png_format(), bytes.as_slice())
     };
     write_image(app, Some(expected_seq), Some(path), Some(image), Some(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{looks_tabular, utf16_text};
+
+    #[test]
+    fn spreadsheet_cells_are_tabular() {
+        assert!(looks_tabular("Name\tQty\r\nTea\t2\r\n")); // block of cells
+        assert!(looks_tabular("Name\tQty\r\n")); // one row
+        assert!(looks_tabular("a,b\r\n1,2\r\n")); // CSV rows
+    }
+
+    #[test]
+    fn single_values_are_not_tabular() {
+        assert!(!looks_tabular("https://example.com/cat.png"));
+        assert!(!looks_tabular("42\r\n"));
+        assert!(!looks_tabular(""));
+        assert!(!looks_tabular("caption\r\n\r\n  \r\n"));
+    }
+
+    #[test]
+    fn utf16_text_stops_at_nul() {
+        let mut b = Vec::new();
+        for u in "a\tb".encode_utf16().chain([0, 0x41]) {
+            b.extend(u.to_le_bytes());
+        }
+        assert_eq!(utf16_text(&b), "a\tb");
+    }
 }

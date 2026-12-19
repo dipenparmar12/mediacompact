@@ -101,6 +101,10 @@ keeps the original clipboard item and caches the smaller copy. You can also pres
 **Ctrl+Alt+Shift+C** or choose **Copy Latest Optimized Image** from the tray menu to copy an optimized
 result as a file on demand.
 
+Copies of spreadsheet cells or CSV rows are left alone in every mode, even though Excel puts a
+picture of the cells on the clipboard too. The log records `copy left unchanged because it holds
+table or text data`.
+
 **Folders.** Each watched folder has its own rule: recursive or not, extensions, excluded folders
 (`node_modules`, `.git`, `build` and similar by default), size limits, mode, format, and where outputs
 go (beside the original, a dedicated folder, a subfolder, or a mirrored tree). New files are
