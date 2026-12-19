@@ -2,7 +2,7 @@
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{DynamicImage, ImageEncoder, RgbImage};
-use mediacompact::config::{Config, Destination, Effort, FolderRule};
+use mediacompact::config::{Config, Destination, Effort, FolderRule, Originals};
 use mediacompact::engine::{Engine, Outcome, Overrides, RetryKind, scan};
 use mediacompact::queue::{Job, Origin};
 use std::fs;
@@ -633,5 +633,69 @@ fn reduced_mode_through_the_engine_marks_the_result_and_reports_the_measured_qua
         matches!(c2.status.as_str(), "compressed" | "skipped"),
         "{c2:?}"
     );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn verified_folder_jobs_can_send_the_original_to_the_recycle_bin() {
+    let root = temp("original-recycle");
+    let source = root.join("Recycle me.png");
+    fs::write(&source, png(600)).unwrap();
+    let mut config = cfg();
+    let mut rule = FolderRule::new(root.display().to_string());
+    rule.set_originals(Originals::RecycleBin);
+    config.folders.push(rule.clone());
+    init();
+    let engine = Engine::new(root.join("data"), config);
+    let mut job = Job::new(source.clone(), Origin::Folder(rule.path), Duration::ZERO);
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("folder job should finish");
+    };
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
+    assert!(PathBuf::from(report.output.unwrap()).is_file());
+    assert!(!source.exists(), "{:?}", report.reason);
+    assert!(report.reason.is_none(), "{:?}", report.reason);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_batch_job_brings_its_own_choice_for_originals() {
+    let root = temp("batch-originals");
+    let source = root.join("Screenshot.png");
+    let bytes = png(600);
+    fs::write(&source, &bytes).unwrap();
+    init();
+    // No folder rule at all: the job's own choice applies.
+    let engine = Engine::new(root.join("data"), cfg());
+    let mut job = Job::new(source.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
+    job.originals = Some(Originals::Archive);
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("batch job should finish");
+    };
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
+    assert!(!source.exists());
+    assert_eq!(
+        fs::read(root.join("Original").join("Screenshot.png")).unwrap(),
+        bytes,
+        "the archived original is byte-for-byte the same"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn originals_stay_when_the_choice_is_keep() {
+    let root = temp("keep-originals");
+    let source = root.join("Screenshot.png");
+    let bytes = png(600);
+    fs::write(&source, &bytes).unwrap();
+    init();
+    let engine = Engine::new(root.join("data"), cfg());
+    let mut job = Job::new(source.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
+    job.originals = Some(Originals::Keep);
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("batch job should finish");
+    };
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
+    assert_eq!(fs::read(&source).unwrap(), bytes);
     let _ = fs::remove_dir_all(root);
 }
