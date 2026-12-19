@@ -7,7 +7,7 @@ use mediacompact::config::Config;
 use mediacompact::job::Report;
 use mediacompact::worker::{self, Registry, Request};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -102,7 +102,8 @@ fn worker_timeout_memory_limit_and_cancellation() {
     );
     unsafe { std::env::remove_var("MEDIACOMPACT_TEST_WORKER_ALLOC_MB") };
 
-    // 3. Cancellation (exit / pause-and-flush) terminates a running worker and cleans up.
+    // 3. Cancellation (exit, Stop all) terminates a running worker and cleans up. A worker
+    //    stopped on purpose reports "cancelled", not an error.
     unsafe { std::env::set_var("MEDIACOMPACT_TEST_WORKER_SLEEP_MS", "60000") };
     let reg = registry.clone();
     let req = request(&src, 30, 128);
@@ -111,11 +112,24 @@ fn worker_timeout_memory_limit_and_cancellation() {
     let started = Instant::now();
     registry.cancel_all();
     let r = t.join().unwrap();
-    assert_eq!(r.status, "error");
+    assert_eq!(r.status, "cancelled", "{r:?}");
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "cancel returned promptly"
     );
+
+    // 4. Stopping one file (the progress window's Stop) stops only that file's worker.
+    let reg = registry.clone();
+    let req = request(&src, 30, 128);
+    let t = std::thread::spawn(move || worker::run(&req, &reg));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!registry.cancel(Path::new("D:\\not\\running.png")));
+    assert!(
+        registry.cancel(&src),
+        "the running file's worker is found by its path"
+    );
+    let r = t.join().unwrap();
+    assert_eq!(r.status, "cancelled", "{r:?}");
     unsafe { std::env::remove_var("MEDIACOMPACT_TEST_WORKER_SLEEP_MS") };
 
     // The original is intact and no half-written temp files remain.
