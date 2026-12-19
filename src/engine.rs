@@ -145,6 +145,11 @@ impl Engine {
         self.registry.cancel_all();
     }
 
+    /// Stops the worker compressing this file, if one is running. Its report says "cancelled".
+    pub fn cancel(&self, path: &Path) -> bool {
+        self.registry.cancel(path)
+    }
+
     pub fn cache_dir(&self) -> PathBuf {
         cache::cache_dir(&self.data_dir)
     }
@@ -264,14 +269,14 @@ impl Engine {
             return Outcome::Done(Report::with(&path, "skipped", "not a regular file"));
         }
         if let Some(e) =
-            lock(&self.index).by_identity(&path, &ident, &fp, job.origin != Origin::Manual)
+            lock(&self.index).by_identity(&path, &ident, &fp, !job.origin.is_explicit())
         {
             // Asked for explicitly and the copy was deleted since: make it again. Forcing also
             // overrides an earlier "skipped" record (for example one made because of the name).
             let output_gone = e.status == "compressed"
                 && e.out.as_deref().is_some_and(|o| !Path::new(o).exists());
             let forced_over_skip = ov.force && e.status != "compressed";
-            if !forced_over_skip && (job.origin != Origin::Manual || !output_gone) {
+            if !forced_over_skip && (!job.origin.is_explicit() || !output_gone) {
                 return Outcome::Done(Report::with(&path, "skipped", already(e)));
             }
         }
@@ -321,7 +326,7 @@ impl Engine {
             // The same bytes were processed before, but an explicit request may redo it when the
             // copy is gone.
             let redo = |e: &&Entry| {
-                job.origin == Origin::Manual
+                job.origin.is_explicit()
                     && e.status == "compressed"
                     && e.out.as_deref().is_some_and(|o| !Path::new(o).exists())
             };

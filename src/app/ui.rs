@@ -43,6 +43,26 @@ pub fn message_font(dpi: u32) -> HFONT {
     }
 }
 
+/// The message font, a third larger and semibold: for a window's one-line headline.
+pub fn headline_font(dpi: u32) -> HFONT {
+    // SAFETY: standard metrics query; the caller deletes the font.
+    unsafe {
+        let mut m: NONCLIENTMETRICSW = std::mem::zeroed();
+        m.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+        SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS,
+            m.cbSize,
+            (&raw mut m).cast(),
+            0,
+            dpi,
+        );
+        let mut lf = m.lfMessageFont;
+        lf.lfHeight = lf.lfHeight * 4 / 3;
+        lf.lfWeight = 600;
+        CreateFontIndirectW(&lf)
+    }
+}
+
 /// Lays out controls in logical pixels. Controls on a page other than the first start hidden;
 /// `made` records (window, page) so the tab control can show and hide whole pages.
 pub struct Builder {

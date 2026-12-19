@@ -14,6 +14,7 @@ pub mod engine;
 pub mod external;
 pub mod ipc;
 pub mod job;
+pub mod progress;
 pub mod queue;
 pub mod resources;
 pub mod storage;

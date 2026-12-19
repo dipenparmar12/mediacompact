@@ -69,15 +69,39 @@ rejected: 0-2.5% extra for about 100 times the time).
 ## Use
 
 Start `MediaCompact-x64.exe` (or `mediacompact start`). On first run it asks three questions:
-watch your Screenshots folder, optimize clipboard images, start with Windows. The tray icon menu:
+watch your Screenshots folder, optimize clipboard images, start with Windows.
+
+**The tray icon** shows what MediaCompact is doing: no badge when it is up to date, a green badge
+while it works, grey with a pause badge while paused, an amber clock while it waits for memory,
+disk space or battery, and a red badge when several pictures in a row could not be compressed.
+Hovering shows the same status line as the menu. **Left-click** opens the progress window;
+**right-click** opens the menu:
 
 ```
-Status: Idle, watching 1 folder(s)      Compress File...         Statistics...
-Resume (while paused)                   Compress Folder...       Settings...
-Pause  >                                Copy Latest Optimized Image   Exit
-                                        Copy Latest File Path
-                                        Open Output Folder
+Compressing: 12 of 40 done             Compress File...              Statistics...
+Show progress...                       Compress Folder...            Settings...
+Recent  >                              Copy Latest Optimized Image   Exit
+Resume (while paused)                  Copy Latest File Path
+Pause   >                              Open Output Folder
 ```
+
+*Recent* lists the last five results (click one to see it in its folder).
+
+**Progress window.** Shows the current batch: a headline (*Compressing 13 of 40*), an overall bar,
+counts (done, running, waiting, failed, space saved) and the time left. The list shows every
+picture: running ones with their own bar, waiting ones in the order they will run, and finished
+ones with their result (*Smaller 1.2 MB -> 640 KB*, *Not changed*, *Skipped* or *Failed* with the
+reason in plain words). Select one or many rows (Ctrl+A, Shift, Ctrl) to:
+
+- **Run next** or **Run last** (right-click): change the order of waiting pictures;
+- **Remove** (Del): take waiting pictures out of the queue, or finished rows off the list;
+- **Retry**: run failed, stopped or skipped pictures again;
+- **Stop** (right-click): stop a picture that is being compressed;
+- **Open**, **Show in folder**, **Copy path** (double-click, Enter, right-click).
+
+*Pause* (with the same choices as the tray, on its arrow) and *Stop all* act on the whole queue;
+*Clear finished* empties the list of results; *Show* filters it. Closing the window never stops
+the work. *Compress Folder* opens the window by itself.
 
 **Pause.** *Pause* pauses everything for 1, 5 or 10 minutes, until MediaCompact restarts, or until
 you resume. A timed pause ends by itself; *Until I resume* is remembered after a restart. The

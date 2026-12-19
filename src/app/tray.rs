@@ -1,11 +1,10 @@
 //! The hidden main window, tray icon and context menu.
 
 use super::{
-    App, WM_BALLOON, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE, WM_TRAY, clipboard, icon,
-    settings, win,
+    App, TrayState, WM_BALLOON, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE, WM_TRAY, clipboard,
+    icon, progress_ui, settings, win,
 };
 use crate::config::{FolderRule, parse_hotkey};
-use crate::engine::Overrides;
 use crate::queue::{Area, Hold};
 use crate::storage::log;
 use std::path::{Path, PathBuf};
@@ -30,9 +29,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, HMENU, MF_DISABLED, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WM_CLIPBOARDUPDATE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 
 /// Resumes everything that is paused.
@@ -62,11 +61,38 @@ const ID_OPEN_OUT: usize = 1006;
 const ID_STATS: usize = 1007;
 const ID_SETTINGS: usize = 1008;
 const ID_EXIT: usize = 1009;
+const ID_PROGRESS: usize = 1010;
+/// Recent results: `ID_RECENT_BASE + i` shows the i-th newest in its folder.
+const ID_RECENT_BASE: usize = 1200;
+const RECENT_COUNT: usize = 5;
 const HOTKEY_ID: i32 = 1;
 const MOD_NOREPEAT: u32 = 0x4000;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 
-static ICON: AtomicIsize = AtomicIsize::new(0);
+/// One icon per tray state, made on first use and kept until exit.
+static ICONS: [AtomicIsize; 5] = [const { AtomicIsize::new(0) }; 5];
+/// The state the tray icon shows now (index into `ICONS`).
+static SHOWN: AtomicIsize = AtomicIsize::new(-1);
+
+fn state_index(s: TrayState) -> usize {
+    match s {
+        TrayState::Idle => 0,
+        TrayState::Working => 1,
+        TrayState::Paused => 2,
+        TrayState::Waiting => 3,
+        TrayState::Attention => 4,
+    }
+}
+
+pub(super) fn icon_for(s: TrayState) -> isize {
+    let slot = &ICONS[state_index(s)];
+    let mut h = slot.load(Ordering::Relaxed);
+    if h == 0 {
+        h = icon::create(s) as isize;
+        slot.store(h, Ordering::Relaxed);
+    }
+    h
+}
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -78,11 +104,13 @@ fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
     d
 }
 
+/// Tooltip: the app name and the status line (the same words as the menu), so hovering is
+/// enough to know whether it is working, paused or waiting.
 fn set_tip(app: &App, d: &mut NOTIFYICONDATAW) {
-    let tip = match app.pause_summary() {
-        Some(p) => format!("MediaCompact: {p}"),
-        None => "MediaCompact".into(),
-    };
+    let mut tip = format!("MediaCompact\n{}", app.status_line());
+    if app.tray_state() == TrayState::Attention {
+        tip += "\nSome pictures could not be compressed: click to see why";
+    }
     win::fill_wide(&mut d.szTip, &tip);
 }
 
@@ -109,7 +137,7 @@ fn hold_for(choice: usize) -> Option<Hold> {
 
 /// The Pause submenu: the five lengths for everything, then one submenu per area.
 /// SAFETY (caller): standard menu construction; the returned menu is owned by its parent.
-unsafe fn pause_menu(app: &App) -> HMENU {
+pub(super) unsafe fn pause_menu(app: &App) -> HMENU {
     // SAFETY: as documented above.
     unsafe {
         let add = |menu: HMENU, flags: u32, id: usize, text: &str| {
@@ -147,15 +175,23 @@ fn add_icon(app: &App) {
     let mut d = nid(app.hwnd());
     d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     d.uCallbackMessage = WM_TRAY;
-    d.hIcon = ICON.load(Ordering::Relaxed) as _;
+    let state = app.tray_state();
+    SHOWN.store(state_index(state) as isize, Ordering::Relaxed);
+    d.hIcon = icon_for(state) as _;
     set_tip(app, &mut d);
     // SAFETY: valid NOTIFYICONDATAW for our window.
     unsafe { Shell_NotifyIconW(NIM_ADD, &d) };
 }
 
+/// Refreshes the tooltip, and the icon when the state changed.
 fn update_tip(app: &App) {
     let mut d = nid(app.hwnd());
     d.uFlags = NIF_TIP;
+    let state = app.tray_state();
+    if SHOWN.swap(state_index(state) as isize, Ordering::Relaxed) != state_index(state) as isize {
+        d.uFlags |= NIF_ICON;
+        d.hIcon = icon_for(state) as _;
+    }
     set_tip(app, &mut d);
     // SAFETY: as above.
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
@@ -201,11 +237,7 @@ fn show_menu(app: &Arc<App>) {
             let w = win::wide(text);
             AppendMenuW(menu, flags, id, w.as_ptr());
         };
-        item(
-            MF_STRING | MF_GRAYED | MF_DISABLED,
-            0,
-            &format!("Status: {}", app.status_line()),
-        );
+        item(MF_STRING | MF_GRAYED | MF_DISABLED, 0, &app.status_line());
         if let Some(e) = &st.last_error {
             let short: String = e.chars().take(80).collect();
             item(
@@ -214,6 +246,9 @@ fn show_menu(app: &Arc<App>) {
                 &format!("Last problem: {short}"),
             );
         }
+        item(MF_STRING, ID_PROGRESS, "Show progress...");
+        SetMenuDefaultItem(menu, ID_PROGRESS as u32, 0); // bold: also what a left click opens
+        item(MF_POPUP, recent_menu(app) as usize, "Recent");
         let q = &st.queue;
         if q.paused_clipboard || q.paused_folders || q.paused_batches {
             item(MF_STRING, ID_RESUME, "Resume");
@@ -389,24 +424,108 @@ fn batches_paused_note(app: &App) {
     }
 }
 
-fn on_command(app: &Arc<App>, id: usize) {
-    let hwnd = app.hwnd();
+/// Handles the Pause menu's commands (from the tray or the progress window). Returns whether
+/// `id` was one of them.
+pub(super) fn pause_command(app: &Arc<App>, id: usize) -> bool {
     match id {
         ID_RESUME => app.resume(&Area::ALL),
         ID_PAUSE_BASE..=ID_PAUSE_LAST => {
             let (scope, choice) = ((id - ID_PAUSE_BASE) / 10, (id - ID_PAUSE_BASE) % 10);
-            if scope <= SCOPE_MENUS.len() {
-                if choice == RESUME_CHOICE {
-                    app.resume(&scope_areas(scope));
-                } else if let Some(hold) = hold_for(choice) {
-                    app.pause(&scope_areas(scope), hold);
-                }
+            if scope > SCOPE_MENUS.len() {
+                return false;
+            }
+            if choice == RESUME_CHOICE {
+                app.resume(&scope_areas(scope));
+            } else if let Some(hold) = hold_for(choice) {
+                app.pause(&scope_areas(scope), hold);
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The newest results, from the history (so they survive a restart): menu text and the file
+/// to show (the optimized copy when there is one, otherwise the picture itself).
+fn recent_items(app: &App) -> Vec<(String, PathBuf)> {
+    app.engine
+        .recent_entries(RECENT_COUNT)
+        .into_iter()
+        .map(|e| {
+            let src = PathBuf::from(&e.src);
+            let name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| e.src.clone());
+            let what = match e.status.as_str() {
+                "compressed" if e.orig > 0 => format!(
+                    "{} -> {} ({:.0}% smaller)",
+                    win::human(e.orig),
+                    win::human(e.size),
+                    100.0 - e.size as f64 * 100.0 / e.orig as f64
+                ),
+                "compressed" => "made smaller".into(),
+                "error" => "could not be compressed".into(),
+                _ => "not changed".into(),
+            };
+            let show = e
+                .out
+                .as_ref()
+                .map(PathBuf::from)
+                .filter(|o| o.exists())
+                .unwrap_or(src);
+            // Menu text: a tab right-aligns the result; "&" would become a shortcut underline.
+            (format!("{}\t{what}", name.replace('&', "&&")), show)
+        })
+        .collect()
+}
+
+/// The Recent submenu: the last few results, and the way to see all of them.
+unsafe fn recent_menu(app: &App) -> HMENU {
+    // SAFETY: standard menu construction; the parent menu owns and destroys it.
+    unsafe {
+        let menu = CreatePopupMenu();
+        let add = |flags: u32, id: usize, text: &str| {
+            let w = win::wide(text);
+            AppendMenuW(menu, flags, id, w.as_ptr());
+        };
+        let recent = recent_items(app);
+        if recent.is_empty() {
+            add(
+                MF_STRING | MF_GRAYED | MF_DISABLED,
+                0,
+                "Nothing compressed yet",
+            );
+        }
+        for (i, (text, _)) in recent.iter().enumerate() {
+            add(MF_STRING, ID_RECENT_BASE + i, text);
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        add(MF_STRING, ID_PROGRESS, "Show all in the progress window");
+        add(MF_STRING, ID_OPEN_OUT, "Open output folder");
+        menu
+    }
+}
+
+fn on_command(app: &Arc<App>, id: usize) {
+    let hwnd = app.hwnd();
+    match id {
+        ID_RESUME | ID_PAUSE_BASE..=ID_PAUSE_LAST => {
+            pause_command(app, id);
+        }
+        ID_PROGRESS => progress_ui::open(app),
+        x if (ID_RECENT_BASE..ID_RECENT_BASE + RECENT_COUNT).contains(&x) => {
+            let recent = recent_items(app);
+            if let Some((_, path)) = recent.get(x - ID_RECENT_BASE) {
+                win::show_in_folder(path);
             }
         }
         ID_FILE => {
             if let Some(p) = pick_file(hwnd) {
                 batches_paused_note(app);
-                app.spawn_manual(vec![p], Overrides::default(), true);
+                app.start_batch(vec![p], true);
             }
         }
         ID_FOLDER => {
@@ -423,7 +542,8 @@ fn on_command(app: &Arc<App>, id: usize) {
                     win::info(hwnd, "No supported images found.", "MediaCompact");
                 } else {
                     batches_paused_note(app);
-                    app.spawn_manual(files, Overrides::default(), true);
+                    app.start_batch(files, true);
+                    progress_ui::open(app); // a folder can take a while: show it working
                 }
             }
         }
@@ -452,7 +572,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     match msg {
         WM_TRAY => {
             let ev = (lp & 0xFFFF) as u32;
-            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP || ev == WM_CONTEXTMENU {
+            // Left click opens the progress window, right click the menu (like sync tools).
+            if ev == WM_LBUTTONUP {
+                progress_ui::open(app);
+            } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 show_menu(app);
             }
             0
@@ -480,6 +603,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_STATE => {
             update_tip(app);
+            progress_ui::refresh_if_open();
             0
         }
         WM_BALLOON => {
@@ -555,7 +679,6 @@ pub fn run(app: &Arc<App>) -> i32 {
             RegisterWindowMessageW(win::wide("TaskbarCreated").as_ptr()),
             Ordering::Relaxed,
         );
-        ICON.store(icon::create() as isize, Ordering::Relaxed);
         add_icon(app);
         if AddClipboardFormatListener(hwnd) == 0 {
             log::warn("clipboard listener not registered");
@@ -565,7 +688,7 @@ pub fn run(app: &Arc<App>) -> i32 {
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if !settings::pre_translate(&msg) {
+            if !settings::pre_translate(&msg) && !progress_ui::pre_translate(&msg) {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -575,7 +698,12 @@ pub fn run(app: &Arc<App>) -> i32 {
         Shell_NotifyIconW(NIM_DELETE, &d);
         RemoveClipboardFormatListener(hwnd);
         UnregisterHotKey(hwnd, HOTKEY_ID);
-        DestroyIcon(ICON.load(Ordering::Relaxed) as _);
+        for slot in &ICONS {
+            let h = slot.swap(0, Ordering::Relaxed);
+            if h != 0 {
+                DestroyIcon(h as _);
+            }
+        }
     }
     0
 }

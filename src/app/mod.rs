@@ -4,6 +4,7 @@
 
 pub mod clipboard;
 pub mod icon;
+pub mod progress_ui;
 pub mod rules;
 pub mod settings;
 pub mod startup;
@@ -16,7 +17,8 @@ use crate::config::{self, Config, FolderRule};
 use crate::engine::{Engine, Overrides};
 use crate::ipc::{self, Req, Resp};
 use crate::job::Report;
-use crate::queue::{Area, Hold, Job, Origin, Queue};
+use crate::progress::Tracker;
+use crate::queue::{Area, Hold, Job, Origin, Push, Queue, QueueEvent};
 use crate::storage::log;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -35,6 +37,26 @@ pub const WM_BALLOON: u32 = WM_APP + 5;
 pub const WM_STATE: u32 = WM_APP + 6;
 
 const BALLOON_MIN_INTERVAL: Duration = Duration::from_secs(15);
+
+/// One Compress File or Folder batch.
+struct BatchRun {
+    left: usize,
+    reports: Vec<Report>,
+    /// Show the summary box at the end (when the progress window is not open).
+    show_result: bool,
+}
+
+/// What the tray icon shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayState {
+    Idle,
+    Working,
+    Paused,
+    /// Held back by the resource governor (low memory, battery saver, disk space).
+    Waiting,
+    /// Several results in a row failed.
+    Attention,
+}
 /// Areas paused until the user resumes, kept across restarts (data folder).
 const PAUSE_FILE: &str = "pause.json";
 
@@ -53,6 +75,11 @@ pub struct App {
     dispatchers: AtomicUsize,
     /// Bumped on every pause or resume, so a pause timer knows whether its pause still stands.
     pause_gen: AtomicU64,
+    /// What is waiting, running and finished: the progress window and the tray read it.
+    pub progress: Arc<Tracker>,
+    /// Compress File and Folder batches still running: results so far and items left.
+    batches: Mutex<std::collections::HashMap<u64, BatchRun>>,
+    next_batch: AtomicU64,
     /// A config file that failed validation at start: saving settings must back it up first.
     pub config_was_invalid: bool,
 }
@@ -259,18 +286,31 @@ impl App {
         Some(parts.join("; "))
     }
 
+    /// One line for the tray menu and the progress window: what MediaCompact is doing now.
     pub fn status_line(&self) -> String {
         let s = self.engine.status(self.queue.stats(), self.watched_count());
-        let q = &s.queue;
+        let (t, _) = self.progress.totals();
         let pause = self.pause_summary();
+        let watching = match s.watched_folders {
+            0 => String::new(),
+            1 => ", watching 1 folder".into(),
+            n => format!(", watching {n} folders"),
+        };
         let base = match s.state.as_str() {
             "paused" => {
-                let what = pause.as_deref().unwrap_or("Paused");
-                return format!("{what} ({} waiting)", q.queued);
+                let what = pause.unwrap_or_else(|| "Paused".into());
+                return if t.total > 0 && t.active() {
+                    format!("{what}. {} of {} done", t.finished, t.total)
+                } else {
+                    what
+                };
             }
             "suspended" => format!("Waiting: {}", s.reason.unwrap_or_default()),
-            "monitoring" => format!("Compressing... ({} waiting)", q.queued),
-            _ => format!("Idle, watching {} folder(s)", s.watched_folders),
+            _ if t.active() && t.total > 0 => {
+                format!("Compressing: {} of {} done", t.finished, t.total)
+            }
+            "monitoring" => "Compressing...".into(),
+            _ => format!("Up to date{watching}"),
         };
         match pause {
             Some(p) => format!("{base}. {p}"),
@@ -278,22 +318,133 @@ impl App {
         }
     }
 
-    /// Runs explicit work (menu actions, IPC batches) on its own thread and reports back.
-    pub fn spawn_manual(self: &Arc<Self>, paths: Vec<PathBuf>, ov: Overrides, show_result: bool) {
-        let app = self.clone();
-        std::thread::spawn(move || {
-            let mut reports: Vec<Report> = Vec::new();
-            for p in &paths {
-                // A pause of Compress File and Folder holds the rest of the batch until it ends.
-                if !app.queue.wait_while_paused(Area::Batches) {
-                    return;
-                }
-                reports.push(app.engine.run_manual(p, &ov));
+    /// Queues a Compress File or Folder batch. Its items show in the progress window, can be
+    /// paused, reordered, removed or stopped there, and wait while batches are paused. Returns
+    /// how many files were accepted (a file already waiting is not queued twice).
+    pub fn start_batch(&self, paths: Vec<PathBuf>, show_result: bool) -> usize {
+        let id = self.next_batch.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut accepted = 0;
+        for p in paths {
+            if self
+                .queue
+                .push(Job::new(p, Origin::Batch { id }, Duration::ZERO))
+                == Push::Queued
+            {
+                accepted += 1;
             }
-            if show_result {
-                win::info(std::ptr::null_mut(), &summarize(&reports), "MediaCompact");
+        }
+        if accepted > 0 {
+            self.batches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    id,
+                    BatchRun {
+                        left: accepted,
+                        reports: Vec::new(),
+                        show_result,
+                    },
+                );
+        }
+        self.post(WM_STATE);
+        accepted
+    }
+
+    /// One item of a batch finished (`Some`) or was removed (`None`). The last one shows the
+    /// summary, unless the progress window already shows it.
+    fn batch_item_done(&self, id: u64, report: Option<&Report>) {
+        let finished = {
+            let mut batches = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(run) = batches.get_mut(&id) else {
+                return;
+            };
+            run.left = run.left.saturating_sub(1);
+            if let Some(r) = report {
+                run.reports.push(r.clone());
             }
-        });
+            if run.left > 0 {
+                return;
+            }
+            batches.remove(&id)
+        };
+        if let Some(run) = finished
+            && run.show_result
+            && !run.reports.is_empty()
+            && !progress_ui::is_open()
+        {
+            std::thread::spawn(move || {
+                win::info(
+                    std::ptr::null_mut(),
+                    &summarize(&run.reports),
+                    "MediaCompact",
+                );
+            });
+        }
+    }
+
+    fn removed_jobs(&self, jobs: &[Job]) {
+        for j in jobs {
+            if let Origin::Batch { id } = j.origin {
+                self.batch_item_done(id, None);
+            }
+        }
+        self.post(WM_STATE);
+    }
+
+    /// Removes waiting items; they will not run.
+    pub fn remove_waiting(&self, paths: &[PathBuf]) {
+        let jobs = self.queue.remove(paths);
+        self.removed_jobs(&jobs);
+    }
+
+    /// Stops the given running items. Their result shows as "Stopped".
+    pub fn stop_running(&self, paths: &[PathBuf]) {
+        for p in paths {
+            self.progress.stop_requested(p);
+            self.engine.cancel(p);
+        }
+        self.post(WM_STATE);
+    }
+
+    /// Stops everything: removes all waiting items and stops the running ones. Watching goes on.
+    pub fn stop_all(&self) {
+        let jobs = self.queue.clear_waiting();
+        self.removed_jobs(&jobs);
+        let running: Vec<PathBuf> = self
+            .progress
+            .snapshot()
+            .items
+            .into_iter()
+            .filter(|i| i.is_running())
+            .map(|i| i.path)
+            .collect();
+        self.stop_running(&running);
+        log::info(&format!(
+            "stopped by the user: {} waiting removed, {} running stopped",
+            jobs.len(),
+            running.len()
+        ));
+    }
+
+    /// What the tray icon should show.
+    pub fn tray_state(&self) -> TrayState {
+        let (totals, attention) = self.progress.totals();
+        if attention {
+            return TrayState::Attention;
+        }
+        let q = self.queue.stats();
+        let busy = totals.active() || q.queued + q.in_flight > 0;
+        if q.paused {
+            return TrayState::Paused;
+        }
+        if self.engine.suspended_reason().is_some() && busy {
+            return TrayState::Waiting;
+        }
+        if q.in_flight > 0 || totals.running > 0 {
+            TrayState::Working
+        } else {
+            TrayState::Idle
+        }
     }
 }
 
@@ -376,6 +527,12 @@ pub fn summarize(reports: &[Report]) -> String {
 }
 
 fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
+    let attention_before = app.progress.attention();
+    app.progress.finished(&job.path, rep);
+    let attention_tripped = !attention_before && app.progress.attention();
+    if let Origin::Batch { id } = job.origin {
+        app.batch_item_done(id, Some(rep));
+    }
     let cfg = app.engine.config();
     let mut ready_as_file = false;
     if let Origin::Clipboard { seq } = job.origin {
@@ -406,8 +563,11 @@ fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
             let _ = std::fs::remove_file(&job.path);
         }
     }
+    let is_clip = matches!(job.origin, Origin::Clipboard { .. });
     match rep.status.as_str() {
-        "compressed" => {
+        // Only the clipboard gets a per-picture notice: the user just copied and may paste now.
+        // Folder and batch results are in the progress window and the tray's Recent menu.
+        "compressed" if is_clip => {
             let name = Path::new(&rep.source)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -435,11 +595,23 @@ fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
             "Clipboard image ready",
             "Press Ctrl+V in a folder to paste the file.",
         ),
-        "error" | "deferred" => app.notify(
-            "MediaCompact",
-            rep.reason.as_deref().unwrap_or("a job failed"),
-        ),
+        "error" if !matches!(job.origin, Origin::Batch { .. }) => {
+            let name = Path::new(&rep.source)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            app.notify(
+                "Could not compress a picture",
+                &format!("{name}: {}", rep.reason.as_deref().unwrap_or("it failed")),
+            );
+        }
         _ => {}
+    }
+    if attention_tripped {
+        app.notify(
+            "Several pictures could not be compressed",
+            "Click the MediaCompact icon to see which ones and why.",
+        );
     }
     app.post(WM_STATE);
     if app.queue.is_idle() {
@@ -681,10 +853,22 @@ pub fn run_tray() -> i32 {
         last_balloon: Mutex::new(None),
         dispatchers: AtomicUsize::new(0),
         pause_gen: AtomicU64::new(0),
+        progress: Arc::new(Tracker::new()),
+        batches: Mutex::new(std::collections::HashMap::new()),
+        next_batch: AtomicU64::new(0),
         config_was_invalid: invalid.is_some(),
     });
     let _ = APP.set(app.clone());
     app.restore_pauses();
+    let tracker = app.progress.clone();
+    queue.set_observer(Arc::new(move |e: QueueEvent| {
+        tracker.on_queue(&e);
+        if let Some(a) = APP.get()
+            && matches!(e, QueueEvent::Started(_) | QueueEvent::Removed(_))
+        {
+            a.post(WM_STATE); // the tray icon and status line show work in progress
+        }
+    }));
 
     let hook_app = app.clone();
     engine.set_hook(Arc::new(move |job, rep| on_job_done(&hook_app, job, rep)));

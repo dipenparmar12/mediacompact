@@ -120,23 +120,55 @@ struct Live {
     job: isize,
     pid: u32,
     dir: PathBuf,
+    path: PathBuf,
 }
 
-/// Tracks running workers so they can all be cancelled (pause-and-flush, exit).
+/// Tracks running workers so they can be cancelled (one file from the progress view, or all of
+/// them at exit).
 #[derive(Default)]
 pub struct Registry {
     live: Mutex<Vec<Live>>,
+    /// Workers stopped on purpose: their run reports "cancelled" instead of an error.
+    cancelled: Mutex<Vec<u32>>,
 }
 
 impl Registry {
     /// Terminates every running worker and removes their half-written temp files.
     pub fn cancel_all(&self) {
         let live = std::mem::take(&mut *self.live.lock().unwrap_or_else(|e| e.into_inner()));
+        self.stop(live);
+    }
+
+    /// Terminates the worker compressing `path`, if any. Returns whether one was running.
+    pub fn cancel(&self, path: &std::path::Path) -> bool {
+        let stopped: Vec<Live> = {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            let (hit, keep) = std::mem::take(&mut *live)
+                .into_iter()
+                .partition(|l| l.path == path);
+            *live = keep;
+            hit
+        };
+        let any = !stopped.is_empty();
+        self.stop(stopped);
+        any
+    }
+
+    fn stop(&self, live: Vec<Live>) {
+        let mut cancelled = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
         for l in live {
+            cancelled.push(l.pid);
             // SAFETY: the handle stays valid until `run` closes it; terminating twice is harmless.
             unsafe { TerminateJobObject(l.job as HANDLE, 1) };
             output::remove_orphan_temps(&l.dir, l.pid);
         }
+    }
+
+    fn take_cancelled(&self, pid: u32) -> bool {
+        let mut c = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
+        let before = c.len();
+        c.retain(|p| *p != pid);
+        c.len() != before
     }
 
     fn add(&self, l: Live) {
@@ -222,6 +254,7 @@ pub fn run(req: &Request, registry: &Registry) -> Report {
         job: job as isize,
         pid,
         dir: work_dir.clone(),
+        path: req.path.clone(),
     });
 
     if let Some(mut stdin) = child.stdin.take() {
@@ -250,6 +283,10 @@ pub fn run(req: &Request, registry: &Registry) -> Report {
     registry.remove(pid);
     // SAFETY: closing the job also kills anything left (KILL_ON_JOB_CLOSE).
     unsafe { CloseHandle(job) };
+    if registry.take_cancelled(pid) {
+        output::remove_orphan_temps(&work_dir, pid);
+        return Report::with(&req.path, "cancelled", "stopped by you");
+    }
 
     if timed_out {
         output::remove_orphan_temps(&work_dir, pid);
