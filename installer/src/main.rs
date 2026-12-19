@@ -26,6 +26,8 @@ const TRAY_EXE: &[u8] = include_bytes!(env!("MC_TRAY_EXE"));
 const CLI_EXE: &[u8] = include_bytes!(env!("MC_CLI_EXE"));
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MediaCompact";
+/// Written by the tray app (`src/app/toast.rs`) the first time it shows a toast.
+const TOAST_APP_ID_KEY: &str = r"Software\Classes\AppUserModelId\MediaCompact.App";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -198,11 +200,16 @@ fn uninstall(silent: bool) -> Result<(), String> {
     let k = wide(UNINSTALL_KEY);
     // SAFETY: valid NUL-terminated key path.
     unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, k.as_ptr()) };
-    // App-owned temporary data only: the clipboard cache and logs.
+    // The app identity that lets the tray app show toast notifications.
+    let k = wide(TOAST_APP_ID_KEY);
+    // SAFETY: valid NUL-terminated key path; the key has no subkeys.
+    unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, k.as_ptr()) };
+    // App-owned temporary data only: the clipboard cache, logs and notification pictures.
     let data = data_dir();
-    for sub in ["cache", "logs"] {
+    for sub in ["cache", "logs", "previews"] {
         let _ = std::fs::remove_dir_all(data.join(sub));
     }
+    let _ = std::fs::remove_file(data.join("notification-icon.png"));
     let wipe = !silent
         && dialog(
             "Also delete your MediaCompact settings and history?\n\n(Choose No to keep them if you reinstall later.)",

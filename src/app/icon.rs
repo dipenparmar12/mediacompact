@@ -122,3 +122,15 @@ pub fn create(state: TrayState) -> HICON {
         icon
     }
 }
+
+/// The icon's pixels as RGBA rows (for the notification icon file): `(size, pixels)`.
+pub fn rgba(state: TrayState) -> (u32, Vec<u8>) {
+    let mut out = Vec::with_capacity(N * N * 4);
+    for y in 0..N {
+        for x in 0..N {
+            let [b, g, r, a] = pixel(state, x, y);
+            out.extend([r, g, b, a]);
+        }
+    }
+    (N as u32, out)
+}

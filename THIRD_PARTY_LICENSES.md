@@ -64,11 +64,24 @@ that this notice accompany binary distributions; it ships with every release.
 | serde_derive v1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_json v1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
 | simd-adler32 v0.3.10 | MIT | https://github.com/mcountryman/simd-adler32 |
+| syn v2.0.119 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |
 | syn v3.0.10 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |
 | unicode-ident v1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident |
 | webp v0.3.1 | MIT OR Apache-2.0 | https://github.com/jaredforth/webp.git |
+| windows v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-collections v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-core v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-future v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-implement v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-interface v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-link v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-numerics v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-reference v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-result v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-strings v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-sys v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-threading v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-time v0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | zmij v1.0.23 | MIT | https://github.com/dtolnay/zmij |
 | zune-core v0.5.5 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |
 | zune-jpeg v0.5.17 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |

@@ -10,6 +10,7 @@ pub mod progress_ui;
 pub mod rules;
 pub mod settings;
 pub mod startup;
+pub mod toast;
 pub mod tray;
 pub mod ui;
 pub mod watcher;
@@ -39,6 +40,14 @@ pub const WM_BALLOON: u32 = WM_APP + 5;
 pub const WM_STATE: u32 = WM_APP + 6;
 
 const BALLOON_MIN_INTERVAL: Duration = Duration::from_secs(15);
+
+/// A notification waiting for the UI thread: the balloon's words, and a toast with a picture
+/// when one could be prepared (the balloon is the fallback when the toast cannot be shown).
+pub struct Notice {
+    pub title: String,
+    pub text: String,
+    pub toast: Option<toast::Toast>,
+}
 
 /// One Compress File or Folder batch.
 struct BatchRun {
@@ -72,7 +81,7 @@ pub struct App {
     /// Holds an automatically published file open until the clipboard changes.
     pasted_file: Mutex<Option<(u32, std::fs::File)>>,
     watchers: Mutex<watcher::Watchers>,
-    balloon: Mutex<Option<(String, String)>>,
+    balloon: Mutex<Option<Notice>>,
     last_balloon: Mutex<Option<Instant>>,
     dispatchers: AtomicUsize,
     /// Bumped on every pause or resume, so a pause timer knows whether its pause still stands.
@@ -108,19 +117,38 @@ impl App {
 
     /// Balloon notification: only when enabled, and at most one every 15 seconds.
     pub fn notify(&self, title: &str, text: &str) {
+        self.notify_with(title, text, || None);
+    }
+
+    /// Like [`App::notify`], with a toast made by `toast` (a picture of the result). `toast`
+    /// runs only when the notification will be shown, on the calling thread; when it gives
+    /// nothing, the plain balloon is shown.
+    pub fn notify_with(
+        &self,
+        title: &str,
+        text: &str,
+        toast: impl FnOnce() -> Option<toast::Toast>,
+    ) {
         if !self.engine.config().notifications {
             return;
         }
-        let mut last = self.last_balloon.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < BALLOON_MIN_INTERVAL) {
-            return;
+        {
+            let mut last = self.last_balloon.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < BALLOON_MIN_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
         }
-        *last = Some(Instant::now());
-        *self.balloon.lock().unwrap_or_else(|e| e.into_inner()) = Some((title.into(), text.into()));
+        let notice = Notice {
+            title: title.into(),
+            text: text.into(),
+            toast: toast(),
+        };
+        *self.balloon.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
         self.post(WM_BALLOON);
     }
 
-    pub fn take_balloon(&self) -> Option<(String, String)> {
+    pub fn take_balloon(&self) -> Option<Notice> {
         self.balloon
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -593,30 +621,7 @@ fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
     match rep.status.as_str() {
         // Only the clipboard gets a per-picture notice: the user just copied and may paste now.
         // Folder and batch results are in the progress window and the tray's Recent menu.
-        "compressed" if is_clip => {
-            let name = Path::new(&rep.source)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let warning = rep
-                .reason
-                .as_ref()
-                .map_or_else(String::new, |reason| format!("\n{reason}"));
-            app.notify(
-                "Image optimized",
-                &format!(
-                    "{name}: {} -> {} ({:.0}% smaller){}{warning}",
-                    win::human(rep.original_bytes.unwrap_or(0)),
-                    win::human(rep.output_bytes.unwrap_or(0)),
-                    rep.saved_percent.unwrap_or(0.0),
-                    if ready_as_file {
-                        "\nPress Ctrl+V in a folder to paste the file."
-                    } else {
-                        ""
-                    },
-                ),
-            );
-        }
+        "compressed" if is_clip => notify_optimized(app, rep, ready_as_file),
         "skipped" if ready_as_file => app.notify(
             "Clipboard image ready",
             "Press Ctrl+V in a folder to paste the file.",
@@ -643,6 +648,54 @@ fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
     if app.queue.is_idle() {
         trim_working_set();
     }
+}
+
+/// "Image optimized": sizes before and after, what was saved, and a picture of the result
+/// when Windows can show one (see [`toast`]).
+fn notify_optimized(app: &Arc<App>, rep: &Report, ready_as_file: bool) {
+    const TITLE: &str = "Image optimized";
+    let name = Path::new(&rep.source)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let sizes = toast::size_line(
+        rep.original_bytes.unwrap_or(0),
+        rep.output_bytes.unwrap_or(0),
+        rep.saved_percent.unwrap_or(0.0),
+    );
+    let mut notes: Vec<&str> = rep.reason.as_deref().into_iter().collect();
+    if ready_as_file {
+        notes.push("Press Ctrl+V in a folder to paste the file.");
+    }
+    let text: String = std::iter::once(format!("{name}: {sizes}"))
+        .chain(notes.iter().map(|n| n.to_string()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let fits = match (rep.width, rep.height) {
+        (Some(w), Some(h)) => u64::from(w) * u64::from(h) <= toast::PREVIEW_MAX_PIXELS,
+        _ => true,
+    };
+    let picture = rep.output.as_deref().filter(|_| fits).map(PathBuf::from);
+    app.notify_with(TITLE, &text, || {
+        let dir = toast::preview_dir(&app.engine.data_dir);
+        let image = match toast::make_preview(&picture?, &dir) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn(&format!("no notification preview: {e}"));
+                return None;
+            }
+        };
+        let mut lines = vec![sizes.clone()];
+        if !notes.is_empty() {
+            lines.push(notes.join(" "));
+        }
+        Some(toast::Toast {
+            title: TITLE.into(),
+            lines,
+            attribution: name.clone(),
+            image,
+        })
+    });
 }
 
 fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
@@ -918,6 +971,8 @@ pub fn run_tray() -> i32 {
 
 /// Spawned from the tray after the window exists.
 pub fn start_background(app: &Arc<App>) {
+    // Notification previews from an earlier run are no longer shown anywhere.
+    toast::clear_previews(&app.engine.data_dir);
     let cfg = app.engine.config();
     app.apply_config((*cfg).clone());
     let maint = app.engine.clone();

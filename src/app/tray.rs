@@ -2,7 +2,7 @@
 
 use super::{
     App, TrayState, WM_BALLOON, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE, WM_TRAY, clipboard,
-    compress_ui, icon, picker, progress_ui, settings, win,
+    compress_ui, icon, picker, progress_ui, settings, toast, win,
 };
 use crate::config::parse_hotkey;
 use crate::queue::{Area, Hold};
@@ -641,8 +641,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_BALLOON => {
-            if let Some((t, x)) = app.take_balloon() {
-                balloon(app, &t, &x);
+            if let Some(notice) = app.take_balloon() {
+                let as_toast = notice.toast.as_ref().is_some_and(|t| {
+                    toast::show(t, &app.engine.data_dir)
+                        .inspect_err(|e| {
+                            log::warn(&format!("toast not shown, using a balloon: {e}"))
+                        })
+                        .is_ok()
+                });
+                if !as_toast {
+                    balloon(app, &notice.title, &notice.text);
+                }
             }
             0
         }

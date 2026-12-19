@@ -142,7 +142,8 @@ already do everything MediaCompact can.
 
 All state is under `%LOCALAPPDATA%\MediaCompact` (or `data\` beside the exe in portable mode):
 `config.json`, `index.json` (history, dedup keys, statistics), `cache\` (clipboard copies, prefix
-`clip-`), `logs\`, and `pause.json` (only while an area is paused *until you resume*). The Statistics window and `mediacompact status` report separately: bytes of
+`clip-`), `logs\`, `previews\` (pictures for the "Image optimized" notification, at most two, emptied
+at start), and `pause.json` (only while an area is paused *until you resume*). The Statistics window and `mediacompact status` report separately: bytes of
 originals compressed, bytes of optimized copies, transfer size saved (original minus copy; **not**
 reclaimed disk), extra disk used by permanent copies against its budget, and cache use.
 
@@ -154,6 +155,11 @@ reclaimed disk), extra disk used by permanent copies against its budget, and cac
   gives a clean memory limit, timeout and crash boundary for every image.
 - **Index is derived state**: written without `fsync` and moved aside if corrupt. Config is written
   with `fsync`.
+- **Toasts through the `windows` crate**: the "Image optimized" notification is a WinRT toast so
+  it can show a picture of the result (`src/app/toast.rs`); everything else stays on `windows-sys`.
+  An unpackaged program needs an app identity for toasts, so the first toast writes
+  `HKCU\Software\Classes\AppUserModelId\MediaCompact.App` (display name and icon), which the
+  uninstaller removes. When the preview or the toast fails, the plain tray balloon is shown.
 - **No `notify` crate**: `ReadDirectoryChangesW` is about 100 lines and avoids a dependency.
 - **Own quantizer instead of pngquant/libimagequant**: libimagequant is GPL-3 and cannot be combined
   with this MIT program. `quant.rs` is a small median-cut + k-means + serpentine Floyd-Steinberg
