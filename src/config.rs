@@ -446,6 +446,30 @@ fn default_exclude_dirs() -> Vec<String> {
 
 pub const ORIGINAL_DIR: &str = "Original";
 
+/// What happens to a picture once a verified smaller copy of it is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Originals {
+    /// Left exactly where it is (the default).
+    #[default]
+    Keep,
+    /// Moved into an `Original` subfolder beside it (same name, numbered if taken).
+    Archive,
+    /// Moved to the Windows Recycle Bin, where it can be restored. Only on drives that have one.
+    RecycleBin,
+}
+
+impl Originals {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "keep" => Some(Self::Keep),
+            "archive" => Some(Self::Archive),
+            "recycle_bin" => Some(Self::RecycleBin),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FolderRule {
@@ -472,8 +496,11 @@ pub struct FolderRule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<Format>,
     pub destination: Destination,
-    /// Move a source to an Original subfolder after its verified copy is saved.
+    /// Older form of `originals: "archive"`, still read; `originals` wins when both are set.
     pub archive_original: bool,
+    /// What happens to a source after its verified copy is saved. Unset: see `archive_original`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub originals: Option<Originals>,
     /// File name template, e.g. `{name}_compressed.{ext}`. Empty uses the global one.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub template: String,
@@ -501,6 +528,7 @@ impl Default for FolderRule {
             format: None,
             destination: Destination::Same,
             archive_original: false,
+            originals: None,
             template: String::new(),
             retention_days: None,
         }
@@ -513,6 +541,22 @@ impl FolderRule {
             path: path.into(),
             ..Self::default()
         }
+    }
+
+    /// What happens to this folder's originals (the older `archive_original` flag included).
+    pub fn originals(&self) -> Originals {
+        self.originals.unwrap_or(if self.archive_original {
+            Originals::Archive
+        } else {
+            Originals::Keep
+        })
+    }
+
+    /// Sets the choice, keeping the older flag in step so an older version still keeps or
+    /// archives (it would ignore "recycle_bin" and keep the originals, the safe reading).
+    pub fn set_originals(&mut self, o: Originals) {
+        self.originals = Some(o);
+        self.archive_original = o == Originals::Archive;
     }
 
     pub fn extension_allowed(&self, path: &Path) -> bool {
@@ -536,7 +580,7 @@ impl FolderRule {
         rel.parent().is_some_and(|dirs| {
             dirs.components().any(|c| {
                 let name = c.as_os_str().to_string_lossy();
-                (self.archive_original && name.eq_ignore_ascii_case(ORIGINAL_DIR))
+                (self.originals() == Originals::Archive && name.eq_ignore_ascii_case(ORIGINAL_DIR))
                     || self
                         .exclude_dirs
                         .iter()
@@ -822,7 +866,8 @@ impl Config {
             }
             match &f.destination {
                 Destination::Subdir { name }
-                    if f.archive_original && name.eq_ignore_ascii_case(ORIGINAL_DIR) =>
+                    if f.originals() == Originals::Archive
+                        && name.eq_ignore_ascii_case(ORIGINAL_DIR) =>
                 {
                     return Err(at("Save copies outside the Original archive folder"));
                 }

@@ -1,8 +1,8 @@
 //! The hidden main window, tray icon and context menu.
 
 use super::{
-    App, TrayState, WM_BALLOON, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE, WM_TRAY, clipboard,
-    icon, progress_ui, settings, win,
+    App, TrayState, WM_BALLOON, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE, WM_TRAY, batch_dialog,
+    clipboard, icon, progress_ui, settings, win,
 };
 use crate::config::{FolderRule, parse_hotkey};
 use crate::queue::{Area, Hold};
@@ -525,24 +525,37 @@ fn on_command(app: &Arc<App>, id: usize) {
         ID_FILE => {
             if let Some(p) = pick_file(hwnd) {
                 batches_paused_note(app);
-                app.start_batch(vec![p], true);
+                app.start_batch(vec![p], true, None);
             }
         }
         ID_FOLDER => {
             if let Some(dir) = pick_folder(hwnd, "Choose a folder to optimize") {
-                let recursive = win::ask(hwnd, "Include subfolders?", "Compress folder");
+                // A watched folder starts with its own choice for originals.
+                let watched = app
+                    .engine
+                    .config()
+                    .folders
+                    .iter()
+                    .find(|r| r.path.eq_ignore_ascii_case(&dir.display().to_string()))
+                    .map(|r| r.originals())
+                    .unwrap_or_default();
+                let Some((recursive, originals)) = batch_dialog::ask(hwnd, &dir, watched) else {
+                    return;
+                };
                 let rule = FolderRule {
                     recursive,
                     ..FolderRule::new(dir.display().to_string())
                 };
                 let mut files = Vec::new();
                 crate::engine::scan(&rule, &dir, &mut files);
+                // Originals already moved aside by MediaCompact are never compressed again.
+                files.retain(|f| !crate::storage::archive::contains(f));
                 files.sort();
                 if files.is_empty() {
                     win::info(hwnd, "No supported images found.", "MediaCompact");
                 } else {
                     batches_paused_note(app);
-                    app.start_batch(files, true);
+                    app.start_batch(files, true, Some(originals));
                     progress_ui::open(app); // a folder can take a while: show it working
                 }
             }

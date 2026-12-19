@@ -1,4 +1,6 @@
-//! Opt-in relocation of a verified job's source within its own directory.
+//! Opt-in handling of a verified job's source: moving it to an `Original` folder beside it, or
+//! to the Recycle Bin. Both only after the source and the smaller copy are checked against the
+//! hashes the worker reported, so a changed file is never moved away.
 
 use super::{index, output};
 use crate::config::ORIGINAL_DIR;
@@ -55,27 +57,7 @@ pub fn move_verified(
         ));
     }
 
-    // Keep both exact files stable through the move. Share read access only to prevent writers
-    // and path replacement between the hash check and the handle-based rename.
-    let original = OpenOptions::new()
-        .access_mode(GENERIC_READ | DELETE)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&source)?;
-    let copy = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(optimized)?;
-    for (file, expected) in [(&original, source_hash), (&copy, optimized_hash)] {
-        let meta = file.metadata()?;
-        if !meta.is_file()
-            || output::is_reparse_or_symlink(&meta)
-            || index::hash_reader(file)? != expected
-        {
-            return Err(io::Error::other("the source or optimized file changed"));
-        }
-    }
+    let (original, _copy) = open_verified(&source, source_hash, &optimized, optimized_hash)?;
 
     match fs::create_dir(&dir) {
         Ok(()) => {}
@@ -114,6 +96,139 @@ pub fn move_verified(
         io::ErrorKind::AlreadyExists,
         "too many original names already exist",
     ))
+}
+
+/// Opens the source (with delete access) and the optimized copy, and checks both against the
+/// hashes the worker reported. Sharing read access only keeps writers out until the handles drop.
+fn open_verified(
+    source: &Path,
+    source_hash: &str,
+    optimized: &Path,
+    optimized_hash: &str,
+) -> io::Result<(File, File)> {
+    let original = OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(source)?;
+    let copy = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(optimized)?;
+    for (file, expected) in [(&original, source_hash), (&copy, optimized_hash)] {
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || output::is_reparse_or_symlink(&meta)
+            || index::hash_reader(file)? != expected
+        {
+            return Err(io::Error::other("the source or optimized file changed"));
+        }
+    }
+    Ok((original, copy))
+}
+
+/// Moves a verified source to the Recycle Bin, where the user can restore it.
+///
+/// Refuses (and keeps the source) when the drive has no Recycle Bin: Windows would delete such a
+/// file for good. If Windows would still have to delete it for good (a file larger than the
+/// Recycle Bin), it asks the user instead of doing it silently.
+pub fn recycle_verified(
+    source: &Path,
+    source_hash: &str,
+    optimized: &Path,
+    optimized_hash: &str,
+) -> io::Result<()> {
+    let source = std::path::absolute(source)?;
+    let optimized = std::path::absolute(optimized)?;
+    if source
+        .as_os_str()
+        .eq_ignore_ascii_case(optimized.as_os_str())
+    {
+        return Err(io::Error::other("the optimized copy replaced the original"));
+    }
+    if !has_recycle_bin(&source) {
+        return Err(io::Error::other(
+            "this drive has no Recycle Bin (network or removable drive)",
+        ));
+    }
+    let before = {
+        let (original, _copy) = open_verified(&source, source_hash, &optimized, optimized_hash)?;
+        original.metadata()?
+    };
+    // The handles must be closed for Windows to move the file. Check that nothing replaced it
+    // in the moment since (same size and write time), then hand it to the shell.
+    let now = fs::symlink_metadata(&source)?;
+    if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
+        return Err(io::Error::other("the source changed"));
+    }
+    shell_recycle(&source)?;
+    if fs::symlink_metadata(&source).is_ok() {
+        return Err(io::Error::other("Windows did not move it"));
+    }
+    Ok(())
+}
+
+/// True for fixed local drives, the ones with a Recycle Bin. Network shares and removable
+/// drives delete files for good even when asked to recycle.
+fn has_recycle_bin(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+    const DRIVE_FIXED: u32 = 3;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut root = vec![0u16; 1024];
+    // SAFETY: NUL-terminated input; the output length is passed.
+    unsafe {
+        if GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) == 0 {
+            return false;
+        }
+        GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED
+    }
+}
+
+fn shell_recycle(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{SHFILEOPSTRUCTW, SHFileOperationW};
+    const FO_DELETE: u32 = 3;
+    const FOF_SILENT: u16 = 0x4;
+    const FOF_NOCONFIRMATION: u16 = 0x10;
+    const FOF_ALLOWUNDO: u16 = 0x40;
+    const FOF_NOERRORUI: u16 = 0x400;
+    const FOF_WANTNUKEWARNING: u16 = 0x4000;
+    // pFrom is a list: each name NUL-terminated, and the list ends with one more NUL.
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: FOF_ALLOWUNDO
+            | FOF_NOCONFIRMATION
+            | FOF_SILENT
+            | FOF_NOERRORUI
+            | FOF_WANTNUKEWARNING,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    // SAFETY: the shell's file operations want COM on the calling thread; `from` outlives the
+    // call. CoUninitialize only balances a successful CoInitializeEx.
+    let (rc, aborted) = unsafe {
+        let com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let rc = SHFileOperationW(&mut op);
+        if com >= 0 {
+            CoUninitialize();
+        }
+        (rc, op.fAnyOperationsAborted != 0)
+    };
+    if rc != 0 {
+        return Err(io::Error::other(format!("Windows error {rc:#x}")));
+    }
+    if aborted {
+        return Err(io::Error::other("cancelled"));
+    }
+    Ok(())
 }
 
 fn cloud_directory(directory: &File) -> io::Result<bool> {

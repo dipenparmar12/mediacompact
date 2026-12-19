@@ -112,7 +112,8 @@ Set `path` (the default is empty). Omitted override keys inherit the global valu
 | `destination` | `{"type":"same"}` | see below |
 | `template` | `""` (use global) | file name template |
 | `retention_days` | off | delete this rule's generated outputs after N days, only if unmodified and hash-matching |
-| `archive_original` | `false` | Move the source to an `Original` subfolder beside it after saving a verified smaller copy. Watched jobs leave managed archives alone, including when a parent folder is watched recursively. |
+| `originals` | unset (keep) | What happens to a source after a verified smaller copy is saved: `keep` (default), `archive` (move to an `Original` subfolder beside it, same name, numbered if taken), or `recycle_bin` (move to the Recycle Bin). Only after the source and the copy are re-checked against the worker's hashes; any failure keeps the source. `recycle_bin` keeps the source on drives without a Recycle Bin (network, removable), and Windows asks before deleting anything for good (a file larger than the Recycle Bin). |
+| `archive_original` | `false` | Older form of `originals: "archive"`, still read when `originals` is unset. Settings keeps it in step (`true` only for `archive`), so an older version keeps the originals of a `recycle_bin` rule. Watched jobs leave managed archives alone, including when a parent folder is watched recursively. |
 
 `destination` forms:
 

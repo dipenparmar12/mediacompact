@@ -339,3 +339,49 @@ pub fn preset_index(mode: Mode, reduction: u32) -> usize {
             .map_or(6, |i| i + 2),
     }
 }
+
+/// The choices for what happens to originals, in the order of the combo boxes that offer them.
+pub const ORIGINALS: [(&str, crate::config::Originals); 3] = [
+    (
+        "Stay where they are (recommended)",
+        crate::config::Originals::Keep,
+    ),
+    (
+        "Move to an Original folder beside them",
+        crate::config::Originals::Archive,
+    ),
+    (
+        "Go to the Recycle Bin",
+        crate::config::Originals::RecycleBin,
+    ),
+];
+
+pub fn originals_index(o: crate::config::Originals) -> usize {
+    ORIGINALS.iter().position(|(_, v)| *v == o).unwrap_or(0)
+}
+
+/// One plain sentence on what the choice does, shown under the combo box.
+pub fn originals_note(o: crate::config::Originals) -> &'static str {
+    match o {
+        crate::config::Originals::Keep => {
+            "Originals are never moved or deleted. Smaller copies are saved as well."
+        }
+        crate::config::Originals::Archive => {
+            "Once its smaller copy is saved and checked, each original moves to an \"Original\" folder beside it, under the same name."
+        }
+        crate::config::Originals::RecycleBin => {
+            "Once its smaller copy is saved and checked, each original goes to the Recycle Bin, where you can restore it. On network and USB drives originals are kept."
+        }
+    }
+}
+
+/// Asks before originals may go to the Recycle Bin. "No" is the default button.
+pub fn confirm_recycle(owner: HWND) -> bool {
+    const MB_DEFBUTTON2: u32 = 0x100;
+    win::message_box(
+        owner,
+        "Send originals to the Recycle Bin?\n\nEach time MediaCompact saves a smaller copy and checks that it shows exactly the same picture, the original is moved to the Recycle Bin. You can restore it from there until the Recycle Bin is emptied.\n\nIf anything goes wrong, or the picture is on a network or USB drive, the original stays where it is.",
+        "Originals",
+        win::MB_YESNO | win::MB_ICONWARNING | MB_DEFBUTTON2,
+    ) == win::IDYES
+}

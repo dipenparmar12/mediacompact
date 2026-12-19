@@ -509,10 +509,9 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
                 before,
                 after,
                 output,
-            } => (
-                Kind::Smaller,
-                "Smaller".into(),
-                if *before > 0 {
+                note,
+            } => {
+                let mut text = if *before > 0 {
                     format!(
                         "{} -> {} ({:.0}% smaller)",
                         win::human(*before),
@@ -521,9 +520,12 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
                     )
                 } else {
                     String::new()
-                },
-                output.clone(),
-            ),
+                };
+                if let Some(n) = note {
+                    text += &format!(". {}", sentence(n));
+                }
+                (Kind::Smaller, "Smaller".into(), text, output.clone())
+            }
             Outcome::Unchanged(r) => (Kind::Unchanged, "Not changed".into(), sentence(r), None),
             Outcome::Skipped(r) => (Kind::Skipped, "Skipped".into(), sentence(r), None),
             Outcome::Failed(r) => (Kind::Failed, "Failed".into(), sentence(r), None),
@@ -890,7 +892,7 @@ fn retry(hwnd: HWND) {
     let ids: Vec<u64> = rows.iter().map(|s| s.2).collect();
     let paths: Vec<PathBuf> = rows.iter().map(|s| s.0.clone()).collect();
     app.progress.clear_finished(Some(&ids));
-    app.start_batch(paths, false);
+    app.start_batch(paths, false, None);
     refresh_if_open();
 }
 
