@@ -3,9 +3,10 @@
 // Window handles are opaque values: passing one around is not a raw-pointer dereference.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use super::picker::{self, Purpose};
 use super::ui::{self, Builder, PRESETS, text};
-use super::{tray, win};
-use crate::config::{Config, Destination, FolderRule, Mode, Originals};
+use super::win;
+use crate::config::{Config, Destination, FolderRule, Mode};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,9 +42,11 @@ pub const ID_SKIP_DIRS: i32 = 315;
 pub const ID_PATH: i32 = 316;
 pub const ID_ORIGINALS: i32 = 317;
 pub const ID_ORIGINALS_NOTE: i32 = 318;
+pub const ID_ORIGINALS_TEXT: i32 = 319;
+pub const ID_ORIGINALS_BROWSE: usize = 320;
 
 const CLIENT_W: i32 = 560;
-const CLIENT_H: i32 = 530;
+const CLIENT_H: i32 = 560;
 const CB_SELCHANGE: usize = 1;
 
 static DONE: AtomicBool = AtomicBool::new(false);
@@ -52,14 +55,14 @@ static ORIGINALS_BEFORE: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 static ORIGINAL: Mutex<Option<FolderRule>> = Mutex::new(None);
 static RESULT: Mutex<Option<FolderRule>> = Mutex::new(None);
 
-const DESTS: [&str; 4] = [
+pub(super) const DESTS: [&str; 4] = [
     "Next to the original",
     "In a sub-folder (name below)",
     "In one folder (path below)",
     "Mirror the folder structure in (path below)",
 ];
 
-const NAMES: [(&str, &str); 5] = [
+pub(super) const NAMES: [(&str, &str); 5] = [
     ("Use the default naming", ""),
     ("photo_compressed.png", "{name}{suffix}.{ext}"),
     ("compressed_photo.png", "compressed_{name}.{ext}"),
@@ -68,13 +71,13 @@ const NAMES: [(&str, &str); 5] = [
 ];
 
 /// Quality choices for a folder: "use the default" plus the first six presets.
-fn quality_items() -> Vec<&'static str> {
+pub(super) fn quality_items() -> Vec<&'static str> {
     std::iter::once("Use the default setting")
         .chain(PRESETS[..6].iter().map(|p| p.name))
         .collect()
 }
 
-fn destination_index(d: &Destination) -> usize {
+pub(super) fn destination_index(d: &Destination) -> usize {
     match d {
         Destination::Same => 0,
         Destination::Subdir { .. } => 1,
@@ -83,7 +86,7 @@ fn destination_index(d: &Destination) -> usize {
     }
 }
 
-fn quality_index(r: &FolderRule) -> usize {
+pub(super) fn quality_index(r: &FolderRule) -> usize {
     match (r.mode, r.reduction_percent) {
         (None, None) => 0,
         (Some(Mode::StrictLossless), _) => 1,
@@ -93,7 +96,7 @@ fn quality_index(r: &FolderRule) -> usize {
     }
 }
 
-fn name_index(t: &str) -> usize {
+pub(super) fn name_index(t: &str) -> usize {
     NAMES.iter().position(|(_, p)| *p == t).unwrap_or(4)
 }
 
@@ -263,18 +266,21 @@ fn build(dlg: HWND, font: windows_sys::Win32::Graphics::Gdi::HFONT, dpi: u32, r:
     b.edit(230, 310, &r.exclude_dirs.join(", "), ID_SKIP_DIRS, false, 0);
     b.y += 30;
     b.label_at(16, 200, "After a smaller copy, originals");
-    let choices: Vec<&str> = ui::ORIGINALS.iter().map(|(t, _)| *t).collect();
-    let current = ui::originals_index(r.originals());
+    let current = ui::originals_index(r);
     ORIGINALS_BEFORE.store(current, Ordering::Relaxed);
-    b.combo(230, 310, ID_ORIGINALS, &choices, current);
+    b.combo(230, 310, ID_ORIGINALS, &ui::ORIGINALS, current);
     b.y += 30;
-    b.note(
+    b.edit(
         230,
-        310,
-        46,
-        ui::originals_note(r.originals()),
-        ID_ORIGINALS_NOTE,
+        230,
+        &ui::originals_text(r),
+        ID_ORIGINALS_TEXT,
+        false,
+        0,
     );
+    b.button(468, 72, "Browse...", ID_ORIGINALS_BROWSE, false);
+    b.y += 30;
+    b.note(230, 310, 46, ui::originals_note(current), ID_ORIGINALS_NOTE);
     b.y += 58;
     b.button(340, 90, "OK", IDOK, true);
     b.button(440, 100, "Cancel", IDCANCEL, false);
@@ -283,8 +289,14 @@ fn build(dlg: HWND, font: windows_sys::Win32::Graphics::Gdi::HFONT, dpi: u32, r:
 
 /// Shows or enables the fields that depend on a choice.
 fn update(dlg: HWND) {
-    let o = ui::ORIGINALS[ui::selected(dlg, ID_ORIGINALS).min(2)].1;
+    let o = ui::selected(dlg, ID_ORIGINALS);
     ui::set_text(dlg, ID_ORIGINALS_NOTE, ui::originals_note(o));
+    ui::enable(
+        dlg,
+        ID_ORIGINALS_TEXT,
+        o == ui::ORIGINALS_SUBFOLDER || o == ui::ORIGINALS_FOLDER,
+    );
+    ui::enable(dlg, ID_ORIGINALS_BROWSE as i32, o == ui::ORIGINALS_FOLDER);
     let d = ui::selected(dlg, ID_DEST);
     ui::enable(dlg, ID_DEST_TEXT, d != 0);
     ui::enable(dlg, ID_BROWSE as i32, d >= 2);
@@ -293,14 +305,20 @@ fn update(dlg: HWND) {
 
 /// Choosing the Recycle Bin needs a deliberate yes; otherwise the earlier choice comes back.
 fn originals_changed(dlg: HWND) {
-    let now = ui::selected(dlg, ID_ORIGINALS).min(2);
+    let now = ui::selected(dlg, ID_ORIGINALS);
     let before = ORIGINALS_BEFORE.load(Ordering::Relaxed);
-    if ui::ORIGINALS[now].1 == Originals::RecycleBin
-        && ui::ORIGINALS[before].1 != Originals::RecycleBin
-        && !ui::confirm_recycle(dlg)
-    {
+    if now == ui::ORIGINALS_RECYCLE && before != now && !ui::confirm_recycle(dlg) {
         ui::set_selected(dlg, ID_ORIGINALS, before);
         return;
+    }
+    // Switching between a sub-folder name and a folder path: start from a sensible value.
+    if now != before {
+        let text = text(dlg, ID_ORIGINALS_TEXT);
+        if now == ui::ORIGINALS_SUBFOLDER && (text.trim().is_empty() || text.contains('\\')) {
+            ui::set_text(dlg, ID_ORIGINALS_TEXT, crate::config::ORIGINAL_DIR);
+        } else if now == ui::ORIGINALS_FOLDER && !text.contains('\\') {
+            ui::set_text(dlg, ID_ORIGINALS_TEXT, "");
+        }
     }
     ORIGINALS_BEFORE.store(now, Ordering::Relaxed);
 }
@@ -313,7 +331,11 @@ fn collect(dlg: HWND) -> Result<FolderRule, String> {
         .ok_or("no folder")?;
     r.enabled = ui::checked(dlg, ID_ENABLED);
     r.recursive = ui::checked(dlg, ID_RECURSIVE);
-    r.set_originals(ui::ORIGINALS[ui::selected(dlg, ID_ORIGINALS).min(2)].1);
+    ui::apply_originals(
+        &mut r,
+        ui::selected(dlg, ID_ORIGINALS),
+        &text(dlg, ID_ORIGINALS_TEXT),
+    );
     // Known types follow the checkboxes; unusual extensions the user added by hand are kept.
     let known = ["png", "bmp", "jpg", "jpeg", "webp"];
     let mut ext: Vec<String> = r
@@ -390,8 +412,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 },
                 IDCANCEL => DONE.store(true, Ordering::Relaxed),
                 ID_BROWSE => {
-                    if let Some(p) = tray::pick_folder(hwnd, "Choose where copies are saved") {
+                    let start = text(hwnd, ID_DEST_TEXT);
+                    if let Some(p) =
+                        picker::folder(hwnd, Purpose::CopiesFolder, Some(Path::new(&start)))
+                    {
                         ui::set_text(hwnd, ID_DEST_TEXT, &p.display().to_string());
+                    }
+                }
+                ID_ORIGINALS_BROWSE => {
+                    let start = text(hwnd, ID_ORIGINALS_TEXT);
+                    if let Some(p) =
+                        picker::folder(hwnd, Purpose::OriginalsFolder, Some(Path::new(&start)))
+                    {
+                        ui::set_text(hwnd, ID_ORIGINALS_TEXT, &p.display().to_string());
                     }
                 }
                 x if x == ID_ORIGINALS as usize && code == CB_SELCHANGE => {
@@ -436,10 +469,13 @@ pub fn summary(r: &FolderRule) -> String {
     if r.mode.is_some() || r.reduction_percent.is_some() {
         parts.push("own quality".into());
     }
-    match r.originals() {
-        Originals::Keep => {}
-        Originals::Archive => parts.push("originals to Original folder".into()),
-        Originals::RecycleBin => parts.push("originals to Recycle Bin".into()),
+    match ui::originals_index(r) {
+        ui::ORIGINALS_SUBFOLDER => {
+            parts.push(format!("originals to \"{}\"", ui::originals_text(r)))
+        }
+        ui::ORIGINALS_FOLDER => parts.push(format!("originals to {}", ui::originals_text(r))),
+        ui::ORIGINALS_RECYCLE => parts.push("originals to Recycle Bin".into()),
+        _ => {}
     }
     if parts.is_empty() {
         r.path.clone()

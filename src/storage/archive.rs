@@ -3,7 +3,7 @@
 //! hashes the worker reported, so a changed file is never moved away.
 
 use super::{index, output};
-use crate::config::ORIGINAL_DIR;
+use crate::config::ArchiveTo;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -23,47 +23,62 @@ use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
 const MARKER: &str = ".mediacompact-originals";
 
 /// Managed archives stay excluded even if the rule is removed or their parent is watched elsewhere.
+/// Any folder MediaCompact moved originals into holds a marker file, whatever its name.
 pub fn contains(path: &Path) -> bool {
-    path.ancestors().any(|ancestor| {
-        ancestor
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(ORIGINAL_DIR))
-            && fs::symlink_metadata(ancestor.join(MARKER)).is_ok_and(|meta| meta.is_file())
-    })
+    path.ancestors()
+        .skip(1)
+        .any(|ancestor| fs::symlink_metadata(ancestor.join(MARKER)).is_ok_and(|m| m.is_file()))
 }
 
+/// Where an original goes: `target` for `rule_root`'s file `source`. A sub-folder sits beside
+/// the original; a chosen folder gets the original's sub-folder path below `rule_root` again.
+pub fn archive_dir(source: &Path, rule_root: Option<&Path>, target: &ArchiveTo) -> PathBuf {
+    let parent = source.parent().unwrap_or(Path::new(""));
+    match target {
+        ArchiveTo::Subfolder { name } => parent.join(name),
+        ArchiveTo::Folder { path } => {
+            let rel = rule_root
+                .and_then(|root| parent.strip_prefix(root).ok())
+                .unwrap_or(Path::new(""));
+            Path::new(path).join(rel)
+        }
+    }
+}
+
+/// Moves a verified source into `dir` (created if needed), keeping its name, numbered if the
+/// name is taken. Across drives the file is copied, the copy is checked, and only then is the
+/// original removed.
 pub fn move_verified(
     source: &Path,
     source_hash: &str,
     optimized: &Path,
     optimized_hash: &str,
+    dir: &Path,
 ) -> io::Result<PathBuf> {
     let source = std::path::absolute(source)?;
     let optimized = std::path::absolute(optimized)?;
-    let parent = source
-        .parent()
-        .ok_or_else(|| io::Error::other("source has no parent directory"))?;
+    let dir = std::path::absolute(dir)?;
     let name = source
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(|| io::Error::other("source has no Unicode file name"))?;
-    let dir = parent.join(ORIGINAL_DIR);
     if optimized
         .ancestors()
         .any(|path| path.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
     {
         return Err(io::Error::other(
-            "the optimized file is inside the Original archive",
+            "the optimized file is inside the originals folder",
+        ));
+    }
+    if source.parent() == Some(dir.as_path()) {
+        return Err(io::Error::other(
+            "the originals folder is the picture's own folder",
         ));
     }
 
     let (original, _copy) = open_verified(&source, source_hash, &optimized, optimized_hash)?;
 
-    match fs::create_dir(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
+    fs::create_dir_all(&dir)?;
     let archive = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -72,7 +87,7 @@ pub fn move_verified(
     let meta = archive.metadata()?;
     if !meta.is_dir() || (output::is_reparse_or_symlink(&meta) && !cloud_directory(&archive)?) {
         return Err(io::Error::other(
-            "Original must be a local folder or a OneDrive folder",
+            "the originals folder must be a local folder or a OneDrive folder",
         ));
     }
     let marker = dir.join(MARKER);
@@ -84,11 +99,15 @@ pub fn move_verified(
         Err(e) => return Err(e),
     }
 
+    const ERROR_NOT_SAME_DEVICE: i32 = 17;
     for n in 0..1000 {
         let candidate = dir.join(output::numbered(name, n));
         match rename(&original, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) => {
+                return copy_then_delete(&original, source_hash, &dir, name);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -229,6 +248,61 @@ fn shell_recycle(path: &Path) -> io::Result<()> {
         return Err(io::Error::other("cancelled"));
     }
     Ok(())
+}
+
+/// Another drive: copy to a new name in `dir`, check the copy's hash, then delete the original
+/// through its open handle (so a file put in its place meanwhile is never deleted).
+fn copy_then_delete(
+    original: &File,
+    source_hash: &str,
+    dir: &Path,
+    name: &str,
+) -> io::Result<PathBuf> {
+    use std::io::{Seek, SeekFrom};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo};
+    for n in 0..1000 {
+        let candidate = dir.join(output::numbered(name, n));
+        let mut dest = match File::create_new(&candidate) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let mut src = original;
+        let copied = src
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| io::copy(&mut src, &mut dest))
+            .and_then(|_| dest.sync_all());
+        drop(dest);
+        let check = || -> io::Result<bool> {
+            Ok(index::hash_reader(&File::open(&candidate)?)? == source_hash)
+        };
+        if copied.is_err() || !check().unwrap_or(false) {
+            let _ = fs::remove_file(&candidate);
+            return Err(copied
+                .err()
+                .unwrap_or_else(|| io::Error::other("the copy on the other drive did not match")));
+        }
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: the handle was opened with DELETE access; the struct is correctly sized.
+        let deleted = unsafe {
+            SetFileInformationByHandle(
+                original.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            )
+        };
+        if deleted == 0 {
+            let e = io::Error::last_os_error();
+            let _ = fs::remove_file(&candidate); // keep one copy: the original, where it was
+            return Err(e);
+        }
+        return Ok(candidate);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "too many original names already exist",
+    ))
 }
 
 fn cloud_directory(directory: &File) -> io::Result<bool> {

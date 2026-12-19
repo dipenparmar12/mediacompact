@@ -459,6 +459,25 @@ pub enum Originals {
     RecycleBin,
 }
 
+/// Where `Originals::Archive` moves an original.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArchiveTo {
+    /// A sub-folder with this name beside each original (default: `Original`).
+    Subfolder { name: String },
+    /// One folder anywhere, on any drive. Sub-folders of the watched or compressed folder are
+    /// recreated inside it, so originals with the same name never collide.
+    Folder { path: String },
+}
+
+impl Default for ArchiveTo {
+    fn default() -> Self {
+        ArchiveTo::Subfolder {
+            name: ORIGINAL_DIR.into(),
+        }
+    }
+}
+
 impl Originals {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -501,6 +520,9 @@ pub struct FolderRule {
     /// What happens to a source after its verified copy is saved. Unset: see `archive_original`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub originals: Option<Originals>,
+    /// Where archived originals go. Unset: an `Original` sub-folder beside each one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_to: Option<ArchiveTo>,
     /// File name template, e.g. `{name}_compressed.{ext}`. Empty uses the global one.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub template: String,
@@ -529,6 +551,7 @@ impl Default for FolderRule {
             destination: Destination::Same,
             archive_original: false,
             originals: None,
+            archive_to: None,
             template: String::new(),
             retention_days: None,
         }
@@ -550,6 +573,19 @@ impl FolderRule {
         } else {
             Originals::Keep
         })
+    }
+
+    /// Where archived originals go.
+    pub fn archive_target(&self) -> ArchiveTo {
+        self.archive_to.clone().unwrap_or_default()
+    }
+
+    /// The name of the archive sub-folder this rule skips, if it archives into sub-folders.
+    fn archive_subfolder(&self) -> Option<String> {
+        match (self.originals(), self.archive_target()) {
+            (Originals::Archive, ArchiveTo::Subfolder { name }) => Some(name),
+            _ => None,
+        }
     }
 
     /// Sets the choice, keeping the older flag in step so an older version still keeps or
@@ -580,7 +616,8 @@ impl FolderRule {
         rel.parent().is_some_and(|dirs| {
             dirs.components().any(|c| {
                 let name = c.as_os_str().to_string_lossy();
-                (self.originals() == Originals::Archive && name.eq_ignore_ascii_case(ORIGINAL_DIR))
+                self.archive_subfolder()
+                    .is_some_and(|archive| name.eq_ignore_ascii_case(&archive))
                     || self
                         .exclude_dirs
                         .iter()
@@ -866,21 +903,45 @@ impl Config {
             }
             match &f.destination {
                 Destination::Subdir { name }
-                    if f.originals() == Originals::Archive
-                        && name.eq_ignore_ascii_case(ORIGINAL_DIR) =>
+                    if f.archive_subfolder()
+                        .is_some_and(|a| name.eq_ignore_ascii_case(&a)) =>
                 {
-                    return Err(at("Save copies outside the Original archive folder"));
+                    return Err(at("Copies and moved originals need different sub-folders"));
                 }
-                Destination::Subdir { name } => validate_suffix(name).map_err(|e| at(&e))?,
+                Destination::Subdir { name } => validate_suffix(name).map_err(|_| {
+                    at("Use a sub-folder name for the copies of 1 to 32 characters, without \\ / : * ? \" < > |")
+                })?,
                 Destination::Dedicated { path } | Destination::Mirrored { path }
                     if path.trim().is_empty() =>
                 {
-                    return Err(at("destination path is empty"));
+                    return Err(at("Choose a folder for the copies"));
                 }
                 _ => {}
             }
             if f.include_extensions.is_empty() {
                 return Err(at("include_extensions is empty"));
+            }
+            if f.originals() == Originals::Archive {
+                match f.archive_target() {
+                    ArchiveTo::Subfolder { name } => {
+                        validate_suffix(&name).map_err(|_| {
+                            at("Use a sub-folder name of 1 to 32 characters, without \\ / : * ? \" < > |")
+                        })?
+                    }
+                    ArchiveTo::Folder { path } => {
+                        let p = Path::new(path.trim());
+                        if path.trim().is_empty() || !p.is_absolute() {
+                            return Err(at("Choose a full folder path for the originals"));
+                        }
+                        let same = |a: &str, b: &str| {
+                            a.trim_end_matches(['\\', '/'])
+                                .eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+                        };
+                        if same(path.trim(), f.path.trim()) {
+                            return Err(at("Originals cannot be moved into the folder itself"));
+                        }
+                    }
+                }
             }
         }
         if !self.hotkeys.copy_latest.is_empty() {

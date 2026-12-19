@@ -92,7 +92,7 @@ impl Area {
         match self {
             Area::Clipboard => "clipboard",
             Area::Folders => "watched folders",
-            Area::Batches => "Compress File and Folder",
+            Area::Batches => "Compress Files and Folders",
         }
     }
 }
@@ -119,9 +119,9 @@ pub struct Job {
     pub busy: u32,
     /// Order among due jobs: lower runs first. "Run next" and "Run last" change it.
     pub rank: i64,
-    /// What to do with the source after a verified copy, chosen for this job (Compress Folder).
-    /// `None` follows the folder rule.
-    pub originals: Option<crate::config::Originals>,
+    /// The settings a Compress Folder batch chose for this job (quality, file type, where copies
+    /// go, what happens to the original). `None`: the watched folder's rule, or the defaults.
+    pub rule: Option<std::sync::Arc<crate::config::FolderRule>>,
 }
 
 impl Job {
@@ -133,7 +133,7 @@ impl Job {
             attempts: 0,
             busy: 0,
             rank: 0,
-            originals: None,
+            rule: None,
         }
     }
 }

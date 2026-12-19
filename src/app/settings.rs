@@ -7,7 +7,7 @@
 //! the same control ids work for every tab.
 
 use super::ui::{self, Builder, PRESETS, checked, ctl, num, preset_index, selected, text};
-use super::{App, rules, tray, win};
+use super::{App, rules, win};
 use crate::config::{
     AuthStyle, ClipboardMode, Config, Effort, External, FolderRule, Format, Mode, Preset,
     ResponseStyle, parse_hotkey, parse_service_url,
@@ -100,12 +100,12 @@ const TABS: [&str; 5] = [
     "Limits",
 ];
 
-const EFFORTS: [(&str, Effort); 3] = [
+pub(super) const EFFORTS: [(&str, Effort); 3] = [
     ("Fast - lightest on your PC (recommended)", Effort::Eco),
     ("Better - smaller files, a bit slower", Effort::Balanced),
     ("Best - smallest files, slowest", Effort::Maximum),
 ];
-const FORMATS: [(&str, Format); 4] = [
+pub(super) const FORMATS: [(&str, Format); 4] = [
     (
         "Whichever is smallest (PNG or WebP)",
         Format::SmallestCompatible,
@@ -850,7 +850,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     DestroyWindow(hwnd);
                 },
                 ID_ADD => {
-                    if let Some(dir) = tray::pick_folder(hwnd, "Choose a folder to watch") {
+                    if let Some(dir) =
+                        super::picker::folder(hwnd, super::picker::Purpose::WatchFolder, None)
+                    {
                         let path = dir.display().to_string();
                         let mut rules = RULES.lock().unwrap_or_else(|e| e.into_inner());
                         let at = rules

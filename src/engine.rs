@@ -183,6 +183,7 @@ impl Engine {
         let base = self.config();
         let rule = match &job.origin {
             Origin::Folder(root) => base.folders.iter().find(|r| &r.path == root).cloned(),
+            Origin::Batch { .. } => job.rule.as_deref().cloned(),
             _ => None,
         };
         let mut cfg = rule
@@ -391,9 +392,7 @@ impl Engine {
         };
         // What happens to the original: the job's own choice (Compress Folder), else the folder
         // rule's. Only after a verified copy, never for clipboard snapshots, never on a dry run.
-        let originals = job
-            .originals
-            .unwrap_or_else(|| rule.as_ref().map_or(Originals::Keep, |r| r.originals()));
+        let originals = rule.as_ref().map_or(Originals::Keep, |r| r.originals());
         if report.verified
             && report.status == "compressed"
             && !ov.dry_run
@@ -410,12 +409,24 @@ impl Engine {
                     out_hash,
                 )
                 .map(|()| "moved to the Recycle Bin".to_string()),
-                _ => crate::storage::archive::move_verified(
-                    &path,
-                    source_hash,
-                    Path::new(out),
-                    out_hash,
-                )
+                _ => {
+                    let target = rule
+                        .as_ref()
+                        .map(|r| r.archive_target())
+                        .unwrap_or_default();
+                    let dir = crate::storage::archive::archive_dir(
+                        &path,
+                        rule.as_ref().map(|r| Path::new(r.path.as_str())),
+                        &target,
+                    );
+                    crate::storage::archive::move_verified(
+                        &path,
+                        source_hash,
+                        Path::new(out),
+                        out_hash,
+                        &dir,
+                    )
+                }
                 .map(|archived| format!("archived: {}", archived.display())),
             };
             match result {
@@ -424,7 +435,7 @@ impl Engine {
                     let place = if originals == Originals::RecycleBin {
                         "the Recycle Bin"
                     } else {
-                        "Original"
+                        "the originals folder"
                     };
                     let warning =
                         format!("Original kept in place. Could not move it to {place}: {e}");

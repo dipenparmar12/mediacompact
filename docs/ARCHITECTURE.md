@@ -27,7 +27,8 @@ src/
   external.rs          optional online optimizer client (WinHTTP, DPAPI key); used only by reduced mode
   ipc.rs               named pipe, current-user DACL, typed requests
   app/                 tray, hidden window, watcher, clipboard, startup, icon;
-                       settings.rs (five tabs), rules.rs (folder dialog), ui.rs (control helpers, presets)
+                       settings.rs (five tabs), rules.rs (folder dialog), ui.rs (control helpers, presets),
+                       compress_ui.rs (Compress Folders window), picker.rs (standard Windows picker, COM)
   cli.rs               commands, routing to a running instance
   bin/mediacompact-tray.rs   main.rs (CLI)
 ```
