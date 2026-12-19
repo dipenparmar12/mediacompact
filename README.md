@@ -80,12 +80,14 @@ Hovering shows the same status line as the menu. **Left-click** opens the progre
 ```
 Compressing: 12 of 40 done             Compress Files...             Statistics...
 Show progress...                       Compress Folders...           Settings...
-Recent  >                              Copy Latest Optimized Image   Exit
-Resume (while paused)                  Copy Latest File Path
-Pause   >                              Open Output Folder
+Recent  >                              Watched Folders  >            Exit
+Resume (while paused)                  Copy Latest Optimized Image
+Pause   >                              Copy Latest File Path
+                                       Open Output Folder
 ```
 
-*Recent* lists the last five results (click one to see it in its folder).
+*Recent* lists the last five results (click one to see it in its folder). *Watched Folders* lists
+the folders being watched: click one to stop watching it (after a yes), or add one.
 
 **Progress window.** Shows the current batch: a headline (*Compressing 13 of 40*), an overall bar,
 counts (done, running, waiting, failed, space saved) and the time left. The list shows every
@@ -94,9 +96,11 @@ ones with their result (*Smaller 1.2 MB -> 640 KB*, *Not changed*, *Skipped* or 
 reason in plain words). Select one or many rows (Ctrl+A, Shift, Ctrl) to:
 
 - **Run next** or **Run last** (right-click): change the order of waiting pictures;
-- **Remove** (Del): take waiting pictures out of the queue, or finished rows off the list;
+- **Remove** (Del): take waiting pictures out of the queue, stop running ones and take them off
+  the list, or take finished rows off the list;
 - **Retry**: run failed, stopped or skipped pictures again;
-- **Stop** (right-click): stop a picture that is being compressed;
+- **Stop** (right-click): stop a picture that is being compressed, also one still waiting for its
+  turn to start;
 - **Open**, **Show in folder**, **Copy path** (double-click, Enter, right-click).
 
 *Pause* (with the same choices as the tray, on its arrow) and *Stop all* act on the whole queue;
@@ -108,17 +112,22 @@ picker, which remembers where you were, or by dragging folders in from Explorer)
 compress now, and give each its own settings:
 
 - **Include sub-folders**, **Quality**, **File type** and **Speed**;
+- **Skip pictures** under a size (KB) or over a size (MB), and **keep copies** only when they are
+  smaller by a percentage (empty boxes show and use the app's defaults);
 - **Save copies**: next to the original, in a sub-folder, in one folder, or mirrored into a folder;
 - **Name copies**: one of the usual patterns or your own;
 - **Originals**: stay where they are (default), move to a sub-folder beside them (name it),
   move to a folder you choose (the folder structure is kept), or go to the Recycle Bin;
 - **Keep watching this folder with these settings**: adds it to watched folders (or updates them).
 
+Below the folder settings, *For all compressing* sets how many pictures are compressed at a time
+(1 to 8) and how long one picture may take; these are the same app settings as in *Settings*.
 Select several folders to change one setting on all of them at once; *Use these settings for all*
 copies every setting shown to the whole list. Each folder shows how many pictures it holds, counted
 in the background. Each folder starts with the settings it had last time, else its watched-folder
 settings, else the settings used last. *Start compressing* runs every ticked folder as one batch and
-opens the progress window. *Compress Files* picks pictures (several at once) with the same picker.
+opens the progress window; the results of the previous run make way for the new one (the tray's
+*Recent* menu keeps them). *Compress Files* picks pictures (several at once) with the same picker.
 
 **Originals.** By default MediaCompact never moves or deletes your pictures. In *Settings for this
 folder* and in *Compress Folders* you can choose instead that, once a smaller copy is saved and

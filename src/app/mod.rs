@@ -423,6 +423,15 @@ impl App {
         self.post(WM_STATE);
     }
 
+    /// Stops the given running items and takes them off the list once they have stopped.
+    pub fn remove_running(&self, paths: &[PathBuf]) {
+        for p in paths {
+            self.progress.remove_when_stopped(p);
+            self.engine.cancel(p);
+        }
+        self.post(WM_STATE);
+    }
+
     /// Stops everything: removes all waiting items and stops the running ones. Watching goes on.
     pub fn stop_all(&self) {
         let jobs = self.queue.clear_waiting();
@@ -878,7 +887,11 @@ pub fn run_tray() -> i32 {
     let _ = APP.set(app.clone());
     app.restore_pauses();
     let tracker = app.progress.clone();
+    let stops = app.engine.clone();
     queue.set_observer(Arc::new(move |e: QueueEvent| {
+        if let QueueEvent::Queued(p, _) = &e {
+            stops.forget_stop(p); // a stop asked for an earlier run of this file is over
+        }
         tracker.on_queue(&e);
         if let Some(a) = APP.get()
             && matches!(e, QueueEvent::Started(_) | QueueEvent::Removed(_))

@@ -777,3 +777,43 @@ fn a_batch_uses_its_own_sub_folder_names_for_copies_and_originals() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn a_file_stopped_before_its_worker_starts_ends_as_cancelled() {
+    let root = temp("stop-before-start");
+    let source = root.join("Screenshot.png");
+    let bytes = png(600);
+    fs::write(&source, &bytes).unwrap();
+    init();
+    let engine = Engine::new(root.join("data"), cfg());
+    // Nothing is running for it yet (it would be waiting for a free slot or to settle).
+    assert!(!engine.cancel(&source));
+    let mut job = Job::new(source.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("a stopped job should finish");
+    };
+    assert_eq!(report.status, "cancelled", "{:?}", report.reason);
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        bytes,
+        "the picture is untouched"
+    );
+
+    // The stop applied to that run only: the next run compresses it.
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("job should finish");
+    };
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
+
+    // A stop left over from an earlier run is forgotten when the file is queued again.
+    let other = root.join("Other.png");
+    fs::write(&other, png(500)).unwrap();
+    engine.cancel(&other);
+    engine.forget_stop(&other);
+    let mut job = Job::new(other.clone(), Origin::Batch { id: 2 }, Duration::ZERO);
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("job should finish");
+    };
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
+    let _ = fs::remove_dir_all(root);
+}
