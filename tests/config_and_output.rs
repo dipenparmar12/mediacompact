@@ -1,7 +1,7 @@
 use mediacompact::compression::OutFormat;
 use mediacompact::config::{
-    Config, Destination, Effort, FolderRule, MOD_ALT, MOD_CONTROL, MOD_SHIFT, Mode, Originals,
-    parse_hotkey, validate_suffix, validate_template,
+    ArchiveTo, Config, Destination, Effort, FolderRule, MOD_ALT, MOD_CONTROL, MOD_SHIFT, Mode,
+    Originals, parse_hotkey, validate_suffix, validate_template,
 };
 use mediacompact::storage::output::{destination_dir, is_own_output, output_name, publish};
 use std::fs;
@@ -358,4 +358,88 @@ fn only_an_archiving_rule_skips_its_original_folders() {
     assert!(r.in_excluded_dir(inside));
     r.set_originals(Originals::RecycleBin);
     assert!(!r.in_excluded_dir(inside));
+}
+
+fn check(rule: FolderRule) -> Result<(), String> {
+    Config {
+        folders: vec![rule],
+        ..Config::default()
+    }
+    .validate()
+}
+
+#[test]
+fn where_originals_go_is_checked_with_plain_messages() {
+    let mut r = FolderRule::new("D:\\Shots");
+    r.set_originals(Originals::Archive);
+    assert!(
+        check(r.clone()).is_ok(),
+        "the Original sub-folder by default"
+    );
+
+    r.archive_to = Some(ArchiveTo::Subfolder {
+        name: "Be:fore".into(),
+    });
+    assert!(check(r.clone()).unwrap_err().contains("sub-folder name"));
+
+    r.archive_to = Some(ArchiveTo::Subfolder {
+        name: "Small".into(),
+    });
+    r.destination = Destination::Subdir {
+        name: "small".into(),
+    };
+    assert!(
+        check(r.clone())
+            .unwrap_err()
+            .contains("different sub-folders")
+    );
+
+    r.destination = Destination::Same;
+    r.archive_to = Some(ArchiveTo::Folder {
+        path: String::new(),
+    });
+    assert!(check(r.clone()).unwrap_err().contains("full folder path"));
+    r.archive_to = Some(ArchiveTo::Folder {
+        path: "d:\\shots\\".into(),
+    });
+    assert!(check(r.clone()).unwrap_err().contains("folder itself"));
+    r.archive_to = Some(ArchiveTo::Folder {
+        path: "E:\\Before".into(),
+    });
+    assert!(check(r.clone()).is_ok());
+
+    // Where originals would go does not matter unless they are moved.
+    r.set_originals(Originals::Keep);
+    r.archive_to = Some(ArchiveTo::Folder {
+        path: String::new(),
+    });
+    assert!(check(r).is_ok());
+}
+
+#[test]
+fn where_originals_go_round_trips_through_the_settings_file() {
+    let mut r = FolderRule::new("D:\\Shots");
+    r.archive_to = Some(ArchiveTo::Folder {
+        path: "E:\\Before".into(),
+    });
+    let json = serde_json::to_string(&r).unwrap();
+    assert!(
+        json.contains(r#""archive_to":{"type":"folder","path":"E:\\\\Before"}"#),
+        "{json}"
+    );
+    let back: FolderRule = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.archive_to, r.archive_to);
+    let plain = serde_json::to_value(FolderRule::new("D:\\Shots")).unwrap();
+    assert!(plain.get("archive_to").is_none(), "unset is not written");
+}
+
+#[test]
+fn a_copies_folder_must_be_chosen() {
+    let mut r = FolderRule::new("D:\\Shots");
+    r.destination = Destination::Dedicated { path: " ".into() };
+    assert!(
+        check(r)
+            .unwrap_err()
+            .contains("Choose a folder for the copies")
+    );
 }
