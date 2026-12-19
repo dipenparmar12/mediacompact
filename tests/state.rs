@@ -1,7 +1,7 @@
 //! Queue, resource governor, dedup index and cache cleanup.
 
 use mediacompact::config::{BatterySaverAction, Config};
-use mediacompact::queue::{Area, Hold, Job, Origin, Push, Queue, Work};
+use mediacompact::queue::{Area, Hold, Job, Origin, Push, Queue, QueueEvent, Work};
 use mediacompact::resources::{Decision, Snapshot, decide};
 use mediacompact::storage::cache::{self, CACHE_PREFIX};
 use mediacompact::storage::index::{Entry, Index, hash_bytes, hash_file, now_secs};
@@ -195,6 +195,101 @@ fn wait_while_paused_returns_when_the_area_resumes() {
     std::thread::sleep(Duration::from_millis(100));
     q.shutdown();
     assert!(!t.join().unwrap(), "shutdown releases a waiting batch");
+}
+
+fn batch(p: &str) -> Job {
+    Job::new(PathBuf::from(p), Origin::Batch { id: 1 }, Duration::ZERO)
+}
+
+fn next_path(q: &Queue) -> PathBuf {
+    match q.pop() {
+        Some(Work::Job(j)) => {
+            q.finish(&j.path);
+            j.path
+        }
+        _ => panic!("expected a job"),
+    }
+}
+
+#[test]
+fn batches_are_not_limited_by_the_event_queue_bound() {
+    let q = Queue::new(2);
+    for i in 0..50 {
+        assert_eq!(q.push(batch(&format!("D:\\b\\{i}.png"))), Push::Queued);
+    }
+    assert_eq!(q.push(job("D:\\w\\a.png", 0)), Push::Queued);
+    assert_eq!(q.push(job("D:\\w\\b.png", 0)), Push::Queued);
+    assert_eq!(
+        q.push(job("D:\\w\\c.png", 0)),
+        Push::Dropped,
+        "folder events keep their own bound"
+    );
+}
+
+#[test]
+fn run_next_and_run_last_reorder_waiting_items() {
+    let q = Queue::new(8);
+    for n in ["a", "b", "c", "d"] {
+        q.push(batch(&format!("D:\\b\\{n}.png")));
+    }
+    q.move_to_front(&[PathBuf::from("D:\\b\\c.png")]);
+    q.move_to_back(&[PathBuf::from("D:\\b\\a.png")]);
+    let order: Vec<PathBuf> = q.waiting().into_iter().map(|(p, _)| p).collect();
+    let expect: Vec<PathBuf> = ["c", "b", "d", "a"]
+        .iter()
+        .map(|n| PathBuf::from(format!("D:\\b\\{n}.png")))
+        .collect();
+    assert_eq!(order, expect);
+    q.push(batch("D:\\b\\e.png"));
+    let run: Vec<PathBuf> = (0..5).map(|_| next_path(&q)).collect();
+    assert_eq!(run[0], expect[0], "run next goes first");
+    assert_eq!(
+        run[4],
+        PathBuf::from("D:\\b\\a.png"),
+        "run last stays last, after newer work"
+    );
+}
+
+#[test]
+fn removed_items_never_run_and_observers_hear_about_it() {
+    let q = Queue::new(8);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    q.set_observer(Arc::new(move |e| s2.lock().unwrap().push(e)));
+    q.push(batch("D:\\b\\a.png"));
+    q.push(batch("D:\\b\\b.png"));
+    let removed = q.remove(&[PathBuf::from("D:\\b\\a.png")]);
+    assert_eq!(removed.len(), 1);
+    assert_eq!(next_path(&q), PathBuf::from("D:\\b\\b.png"));
+    assert!(q.is_idle());
+    let events = seen.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec![
+            QueueEvent::Queued(PathBuf::from("D:\\b\\a.png"), Area::Batches),
+            QueueEvent::Queued(PathBuf::from("D:\\b\\b.png"), Area::Batches),
+            QueueEvent::Removed(PathBuf::from("D:\\b\\a.png")),
+            QueueEvent::Started(PathBuf::from("D:\\b\\b.png")),
+        ]
+    );
+}
+
+#[test]
+fn clear_waiting_empties_the_queue_but_not_running_work() {
+    let q = Queue::new(8);
+    q.push(batch("D:\\b\\a.png"));
+    q.push(batch("D:\\b\\b.png"));
+    let Some(Work::Job(running)) = q.pop() else {
+        panic!()
+    };
+    assert_eq!(q.clear_waiting().len(), 1);
+    assert_eq!(q.stats().queued, 0);
+    assert_eq!(
+        q.stats().in_flight,
+        1,
+        "the running job is stopped separately"
+    );
+    q.finish(&running.path);
 }
 
 #[test]

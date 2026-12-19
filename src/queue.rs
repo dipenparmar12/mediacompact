@@ -19,9 +19,36 @@ pub enum Origin {
     Folder(String),
     /// A snapshot of the clipboard image written to the cache. The source file is app-owned.
     Clipboard { seq: u32 },
-    /// CLI, tray menu or IPC request.
+    /// CLI, tray menu or IPC request, and files copied to the clipboard.
     Manual,
+    /// One file of a Compress File or Compress Folder batch started from the tray.
+    Batch { id: u64 },
 }
+
+impl Origin {
+    /// Asked for by the user (as opposed to found by a watcher or the clipboard listener).
+    pub fn is_explicit(&self) -> bool {
+        matches!(self, Origin::Manual | Origin::Batch { .. })
+    }
+}
+
+/// What the queue tells its observer (the progress view). Paths identify items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueEvent {
+    /// A new item is waiting (not sent for coalesced events).
+    Queued(PathBuf, Area),
+    /// A worker took the item.
+    Started(PathBuf),
+    /// The item went back to waiting (resources, locked file).
+    Requeued(PathBuf),
+    /// The user removed a waiting item; it will not run.
+    Removed(PathBuf),
+}
+
+pub type Observer = std::sync::Arc<dyn Fn(QueueEvent) + Send + Sync>;
+
+/// Batch jobs the user picked are not subject to the event queue's bound, only to this cap.
+pub const MAX_BATCH_ITEMS: usize = 100_000;
 
 /// An area of work that can be paused on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -47,6 +74,7 @@ impl Area {
         match origin {
             Origin::Folder(_) => Area::Folders,
             Origin::Clipboard { .. } | Origin::Manual => Area::Clipboard,
+            Origin::Batch { .. } => Area::Batches,
         }
     }
 
@@ -89,6 +117,8 @@ pub struct Job {
     pub attempts: u32,
     /// Locked/changing-file retries so far (bounded).
     pub busy: u32,
+    /// Order among due jobs: lower runs first. "Run next" and "Run last" change it.
+    pub rank: i64,
 }
 
 impl Job {
@@ -99,6 +129,7 @@ impl Job {
             not_before: Instant::now() + delay,
             attempts: 0,
             busy: 0,
+            rank: 0,
         }
     }
 }
@@ -135,6 +166,7 @@ pub struct Queue {
     st: Mutex<State>,
     cv: Condvar,
     limit: std::sync::atomic::AtomicUsize,
+    observer: std::sync::RwLock<Option<Observer>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -185,6 +217,28 @@ impl Queue {
             st: Mutex::new(State::default()),
             cv: Condvar::new(),
             limit: std::sync::atomic::AtomicUsize::new(limit.max(1)),
+            observer: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// Receives item events. Called with no queue lock held.
+    pub fn set_observer(&self, observer: Observer) {
+        *self.observer.write().unwrap_or_else(|e| e.into_inner()) = Some(observer);
+    }
+
+    fn emit(&self, events: Vec<QueueEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let observer = self
+            .observer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(o) = observer {
+            for e in events {
+                o(e);
+            }
         }
     }
 
@@ -193,50 +247,171 @@ impl Queue {
     }
 
     pub fn push(&self, job: Job) -> Push {
+        let (result, event) = self.push_inner(job);
+        self.emit(event.into_iter().collect());
+        result
+    }
+
+    fn push_inner(&self, mut job: Job) -> (Push, Option<QueueEvent>) {
         let mut s = self.lock();
         if let Some(existing) = s.items.iter_mut().find(|j| j.path == job.path) {
             existing.not_before = existing.not_before.max(job.not_before);
             s.coalesced += 1;
             self.cv.notify_all();
-            return Push::Coalesced;
+            return (Push::Coalesced, None);
         }
         if s.in_flight.contains(&job.path) {
             s.redo.insert(job.path.clone(), job);
             s.coalesced += 1;
-            return Push::Coalesced;
+            return (Push::Coalesced, None);
         }
-        if s.items.len() >= self.limit.load(std::sync::atomic::Ordering::Relaxed) {
+        let is_batch = matches!(job.origin, Origin::Batch { .. });
+        let limit = if is_batch {
+            MAX_BATCH_ITEMS
+        } else {
+            self.limit.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let events = s
+            .items
+            .iter()
+            .filter(|j| !matches!(j.origin, Origin::Batch { .. }))
+            .count();
+        let held = if is_batch { s.items.len() } else { events };
+        if held >= limit {
             s.dropped += 1;
             if let Origin::Folder(rule) = &job.origin {
                 s.overflow
                     .entry(rule.clone())
                     .or_insert_with(SystemTime::now);
             }
-            return Push::Dropped;
+            return (Push::Dropped, None);
         }
+        // New work keeps rank 0: after "Run next" items, before "Run last" ones.
+        job.rank = 0;
+        let event = QueueEvent::Queued(job.path.clone(), Area::of(&job.origin));
         s.items.push(job);
         s.peak = s.peak.max(s.items.len());
         self.cv.notify_all();
-        Push::Queued
+        (Push::Queued, Some(event))
     }
 
     /// Puts a job back after a retryable failure. Allowed even when full: it was already admitted.
     pub fn requeue(&self, mut job: Job, delay: Duration) {
-        let mut s = self.lock();
-        s.in_flight.remove(&job.path);
-        job.not_before = Instant::now() + delay;
-        s.items.push(job);
-        self.cv.notify_all();
+        let path = job.path.clone();
+        {
+            let mut s = self.lock();
+            s.in_flight.remove(&job.path);
+            job.not_before = Instant::now() + delay;
+            s.items.push(job);
+            self.cv.notify_all();
+        }
+        self.emit(vec![QueueEvent::Requeued(path)]);
     }
 
     /// Marks a job as finished. A newer event that arrived meanwhile is queued again.
     pub fn finish(&self, path: &Path) {
+        let event = {
+            let mut s = self.lock();
+            s.in_flight.remove(path);
+            let event = s.redo.remove(path).map(|job| {
+                let e = QueueEvent::Queued(job.path.clone(), Area::of(&job.origin));
+                s.items.push(job);
+                e
+            });
+            self.cv.notify_all();
+            event
+        };
+        self.emit(event.into_iter().collect());
+    }
+
+    /// Removes waiting items (running ones are not touched). Returns the removed jobs.
+    pub fn remove(&self, paths: &[PathBuf]) -> Vec<Job> {
+        let removed: Vec<Job> = {
+            let mut s = self.lock();
+            let mut removed = Vec::new();
+            let mut i = 0;
+            while i < s.items.len() {
+                if paths.contains(&s.items[i].path) {
+                    removed.push(s.items.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            for p in paths {
+                if let Some(j) = s.redo.remove(p) {
+                    removed.push(j);
+                }
+            }
+            self.cv.notify_all();
+            removed
+        };
+        self.emit(
+            removed
+                .iter()
+                .map(|j| QueueEvent::Removed(j.path.clone()))
+                .collect(),
+        );
+        removed
+    }
+
+    /// Removes every waiting item. Returns the removed jobs.
+    pub fn clear_waiting(&self) -> Vec<Job> {
+        let paths: Vec<PathBuf> = {
+            let s = self.lock();
+            s.items
+                .iter()
+                .map(|j| j.path.clone())
+                .chain(s.redo.keys().cloned())
+                .collect()
+        };
+        self.remove(&paths)
+    }
+
+    /// Moves waiting items ahead of all others ("Run next"), keeping their relative order.
+    pub fn move_to_front(&self, paths: &[PathBuf]) {
+        self.rerank(paths, true);
+    }
+
+    /// Moves waiting items behind all others ("Run last"), keeping their relative order.
+    pub fn move_to_back(&self, paths: &[PathBuf]) {
+        self.rerank(paths, false);
+    }
+
+    fn rerank(&self, paths: &[PathBuf], front: bool) {
         let mut s = self.lock();
-        s.in_flight.remove(path);
-        if let Some(job) = s.redo.remove(path) {
-            s.items.push(job);
+        let (lo, hi) = s
+            .items
+            .iter()
+            .fold((0i64, 0i64), |(lo, hi), j| (lo.min(j.rank), hi.max(j.rank)));
+        // Keep the chosen items in their current run order.
+        let mut chosen: Vec<usize> = (0..s.items.len())
+            .filter(|&i| paths.contains(&s.items[i].path))
+            .collect();
+        chosen.sort_by_key(|&i| (s.items[i].rank, s.items[i].not_before));
+        let n = chosen.len() as i64;
+        for (k, i) in chosen.into_iter().enumerate() {
+            s.items[i].rank = if front {
+                lo - n + k as i64
+            } else {
+                hi + 1 + k as i64
+            };
+            if front {
+                // Due now, so "Run next" is not held back by a debounce delay.
+                s.items[i].not_before = s.items[i].not_before.min(Instant::now());
+            }
         }
         self.cv.notify_all();
+    }
+
+    /// Waiting items in the order they will run (paused areas included).
+    pub fn waiting(&self) -> Vec<(PathBuf, Origin)> {
+        let s = self.lock();
+        let mut items: Vec<&Job> = s.items.iter().collect();
+        items.sort_by_key(|j| (j.rank, j.not_before));
+        items
+            .into_iter()
+            .map(|j| (j.path.clone(), j.origin.clone()))
+            .collect()
     }
 
     /// Records that a folder lost events (watcher overflow) so it is rescanned when idle.
@@ -249,6 +424,14 @@ impl Queue {
     /// Blocks until a job is due, the queue is idle with overflow to reconcile, or shutdown.
     /// Jobs in a paused area stay queued and are skipped until that area resumes.
     pub fn pop(&self) -> Option<Work> {
+        let work = self.pop_inner();
+        if let Some(Work::Job(j)) = &work {
+            self.emit(vec![QueueEvent::Started(j.path.clone())]);
+        }
+        work
+    }
+
+    fn pop_inner(&self) -> Option<Work> {
         let mut s = self.lock();
         loop {
             if s.shutdown {
@@ -261,7 +444,7 @@ impl Queue {
                 .iter()
                 .enumerate()
                 .filter(|(_, j)| j.not_before <= now && !s.held(Area::of(&j.origin)))
-                .min_by_key(|(_, j)| j.not_before)
+                .min_by_key(|(_, j)| (j.rank, j.not_before))
                 .map(|(i, _)| i);
             if let Some(i) = due {
                 let job = s.items.remove(i);

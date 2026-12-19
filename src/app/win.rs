@@ -74,6 +74,21 @@ pub fn shell_open(path: &Path) {
     }
 }
 
+/// Opens Explorer on the file's folder with the file selected.
+pub fn show_in_folder(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            shell_open(dir);
+        }
+        return;
+    }
+    // Explorer wants `/select,"path"` as one raw argument; a Windows path cannot contain `"`.
+    let _ = std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn();
+}
+
 /// Human-readable size: `1.4 MB`.
 pub fn human(bytes: u64) -> String {
     const U: [&str; 4] = ["B", "KB", "MB", "GB"];
