@@ -535,16 +535,28 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
             ),
         },
     };
-    let folder = it
-        .path
-        .parent()
-        .map(|d| d.display().to_string())
-        .unwrap_or_default();
+    // Clipboard pictures live in the app's cache under a generated name: say what they are.
+    let from_clipboard = it.area == Area::Clipboard
+        && file_name(&it.path).starts_with(crate::storage::cache::CACHE_PREFIX);
+    let (name, folder) = if from_clipboard {
+        (
+            "Picture from the clipboard".to_string(),
+            "Clipboard".to_string(),
+        )
+    } else {
+        (
+            file_name(&it.path),
+            it.path
+                .parent()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default(),
+        )
+    };
     Row {
         id: it.id,
         path: it.path.clone(),
         kind,
-        cols: [file_name(&it.path), status, result, folder],
+        cols: [name, status, result, folder],
         frac: progress::estimate(it, all),
         output,
         paused,

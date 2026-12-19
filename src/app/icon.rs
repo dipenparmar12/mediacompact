@@ -53,7 +53,9 @@ fn body(x: usize, y: usize, fill: [u8; 4]) -> [u8; 4] {
 fn glyph(state: TrayState, dx: f32, dy: f32) -> bool {
     match state {
         // Three dots: "busy" (an arc would read as a check mark at this size).
-        TrayState::Working => [-3.3f32, 0.0, 3.3].iter().any(|c| (dx - c).hypot(dy) <= 1.4),
+        TrayState::Working => [-3.3f32, 0.0, 3.3]
+            .iter()
+            .any(|c| (dx - c).hypot(dy) <= 1.4),
         // Two vertical bars.
         TrayState::Paused => {
             dy.abs() <= 3.5 && ((-3.0..=-1.2).contains(&dx) || (1.2..=3.0).contains(&dx))
