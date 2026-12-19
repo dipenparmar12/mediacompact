@@ -2,13 +2,13 @@
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{DynamicImage, ImageEncoder, RgbImage};
-use mediacompact::config::{Config, Destination, Effort, FolderRule, Originals};
+use mediacompact::config::{ArchiveTo, Config, Destination, Effort, FolderRule, Originals};
 use mediacompact::engine::{Engine, Outcome, Overrides, RetryKind, scan};
 use mediacompact::queue::{Job, Origin};
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 fn init() {
@@ -668,7 +668,9 @@ fn a_batch_job_brings_its_own_choice_for_originals() {
     // No folder rule at all: the job's own choice applies.
     let engine = Engine::new(root.join("data"), cfg());
     let mut job = Job::new(source.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
-    job.originals = Some(Originals::Archive);
+    let mut rule = FolderRule::new(root.display().to_string());
+    rule.set_originals(Originals::Archive);
+    job.rule = Some(Arc::new(rule));
     let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
         panic!("batch job should finish");
     };
@@ -691,11 +693,127 @@ fn originals_stay_when_the_choice_is_keep() {
     init();
     let engine = Engine::new(root.join("data"), cfg());
     let mut job = Job::new(source.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
-    job.originals = Some(Originals::Keep);
+    job.rule = Some(Arc::new(FolderRule::new(root.display().to_string())));
     let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
         panic!("batch job should finish");
     };
     assert_eq!(report.status, "compressed", "{:?}", report.reason);
     assert_eq!(fs::read(&source).unwrap(), bytes);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_batch_moves_originals_to_a_chosen_folder_keeping_sub_folders() {
+    let root = temp("batch-originals-folder");
+    let nested = root.join("pics").join("2026");
+    fs::create_dir_all(&nested).unwrap();
+    let source = nested.join("Screenshot.png");
+    let bytes = png(600);
+    fs::write(&source, &bytes).unwrap();
+    init();
+    let engine = Engine::new(root.join("data"), cfg());
+    let moved = root.join("moved");
+    let mut rule = FolderRule::new(root.join("pics").display().to_string());
+    rule.recursive = true;
+    rule.set_originals(Originals::Archive);
+    rule.archive_to = Some(ArchiveTo::Folder {
+        path: moved.display().to_string(),
+    });
+    let mut job = Job::new(source.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
+    job.rule = Some(Arc::new(rule));
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("batch job should finish");
+    };
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
+    assert!(!source.exists(), "{:?}", report.reason);
+    assert_eq!(
+        fs::read(moved.join("2026").join("Screenshot.png")).unwrap(),
+        bytes,
+        "the original keeps its place under the chosen folder"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_batch_uses_its_own_sub_folder_names_for_copies_and_originals() {
+    let root = temp("batch-subfolders");
+    let source = root.join("Screenshot.png");
+    let bytes = png(600);
+    fs::write(&source, &bytes).unwrap();
+    init();
+    let engine = Engine::new(root.join("data"), cfg());
+    let mut rule = FolderRule::new(root.display().to_string());
+    rule.destination = Destination::Subdir {
+        name: "Small".into(),
+    };
+    rule.set_originals(Originals::Archive);
+    rule.archive_to = Some(ArchiveTo::Subfolder {
+        name: "Before".into(),
+    });
+    let mut job = Job::new(source.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
+    job.rule = Some(Arc::new(rule));
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("batch job should finish");
+    };
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
+    let out = PathBuf::from(report.output.unwrap());
+    assert_eq!(out.parent().unwrap(), root.join("Small"));
+    assert_eq!(
+        fs::read(root.join("Before").join("Screenshot.png")).unwrap(),
+        bytes
+    );
+    let mut again = Vec::new();
+    scan(
+        &FolderRule {
+            recursive: true,
+            ..FolderRule::new(root.display().to_string())
+        },
+        &root,
+        &mut again,
+    );
+    assert!(
+        !again.iter().any(|p| p.starts_with(root.join("Before"))),
+        "moved originals are never picked up again: {again:?}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_file_stopped_before_its_worker_starts_ends_as_cancelled() {
+    let root = temp("stop-before-start");
+    let source = root.join("Screenshot.png");
+    let bytes = png(600);
+    fs::write(&source, &bytes).unwrap();
+    init();
+    let engine = Engine::new(root.join("data"), cfg());
+    // Nothing is running for it yet (it would be waiting for a free slot or to settle).
+    assert!(!engine.cancel(&source));
+    let mut job = Job::new(source.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("a stopped job should finish");
+    };
+    assert_eq!(report.status, "cancelled", "{:?}", report.reason);
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        bytes,
+        "the picture is untouched"
+    );
+
+    // The stop applied to that run only: the next run compresses it.
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("job should finish");
+    };
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
+
+    // A stop left over from an earlier run is forgotten when the file is queued again.
+    let other = root.join("Other.png");
+    fs::write(&other, png(500)).unwrap();
+    engine.cancel(&other);
+    engine.forget_stop(&other);
+    let mut job = Job::new(other.clone(), Origin::Batch { id: 2 }, Duration::ZERO);
+    let Outcome::Done(report) = engine.run_job(&mut job, &Overrides::default()) else {
+        panic!("job should finish");
+    };
+    assert_eq!(report.status, "compressed", "{:?}", report.reason);
     let _ = fs::remove_dir_all(root);
 }

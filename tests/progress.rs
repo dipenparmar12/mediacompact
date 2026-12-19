@@ -149,3 +149,62 @@ fn time_left_needs_a_few_results() {
     assert_eq!(human_duration(200), "3 min 20 s");
     assert_eq!(human_duration(3900), "1 h 05 min");
 }
+
+#[test]
+fn a_new_batch_starts_on_a_clean_list_but_recent_results_stay() {
+    let t = Tracker::new();
+    for name in ["D:\\b\\1.png", "D:\\b\\2.png"] {
+        t.queued(&p(name), Area::Batches);
+        t.started(&p(name));
+    }
+    t.finished(
+        &p("D:\\b\\1.png"),
+        &report("D:\\b\\1.png", "compressed", None, Some((1000, 600))),
+    );
+    t.finished(
+        &p("D:\\b\\2.png"),
+        &report("D:\\b\\2.png", "cancelled", Some("stopped by you"), None),
+    );
+    assert_eq!(t.snapshot().items.len(), 2);
+
+    t.queued(&p("D:\\c\\1.png"), Area::Batches);
+    let s = t.snapshot();
+    assert_eq!(
+        s.items.len(),
+        1,
+        "the stopped and finished rows of the last run make way"
+    );
+    assert_eq!(s.items[0].path, p("D:\\c\\1.png"));
+    assert_eq!(s.totals.total, 1);
+    assert_eq!(t.recent(5).len(), 2, "the tray's Recent menu keeps them");
+}
+
+#[test]
+fn watched_folder_results_add_to_the_list() {
+    let t = Tracker::new();
+    t.queued(&p("D:\\w\\1.png"), Area::Folders);
+    t.started(&p("D:\\w\\1.png"));
+    t.finished(
+        &p("D:\\w\\1.png"),
+        &report("D:\\w\\1.png", "compressed", None, Some((1000, 600))),
+    );
+    t.queued(&p("D:\\w\\2.png"), Area::Folders);
+    assert_eq!(t.snapshot().items.len(), 2);
+}
+
+#[test]
+fn a_running_item_removed_by_the_user_leaves_once_stopped() {
+    let t = Tracker::new();
+    t.queued(&p("D:\\b\\1.png"), Area::Batches);
+    t.started(&p("D:\\b\\1.png"));
+    t.remove_when_stopped(&p("D:\\b\\1.png"));
+    let s = t.snapshot();
+    assert!(s.items[0].stop_requested, "shown as stopping until it has");
+    t.finished(
+        &p("D:\\b\\1.png"),
+        &report("D:\\b\\1.png", "cancelled", Some("stopped by you"), None),
+    );
+    let s = t.snapshot();
+    assert!(s.items.is_empty());
+    assert!(!s.totals.active());
+}

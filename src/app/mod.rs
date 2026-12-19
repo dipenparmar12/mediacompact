@@ -2,9 +2,10 @@
 //! power notifications; background threads run the queue, folder watchers and the IPC pipe.
 //! The message loop blocks in `GetMessageW`, so an idle app uses no CPU.
 
-pub mod batch_dialog;
 pub mod clipboard;
+pub mod compress_ui;
 pub mod icon;
+pub mod picker;
 pub mod progress_ui;
 pub mod rules;
 pub mod settings;
@@ -78,7 +79,7 @@ pub struct App {
     pause_gen: AtomicU64,
     /// What is waiting, running and finished: the progress window and the tray read it.
     pub progress: Arc<Tracker>,
-    /// Compress File and Folder batches still running: results so far and items left.
+    /// Compress Files and Folders batches still running: results so far and items left.
     batches: Mutex<std::collections::HashMap<u64, BatchRun>>,
     next_batch: AtomicU64,
     /// A config file that failed validation at start: saving settings must back it up first.
@@ -322,18 +323,29 @@ impl App {
     /// Queues a Compress File or Folder batch. Its items show in the progress window, can be
     /// paused, reordered, removed or stopped there, and wait while batches are paused. Returns
     /// how many files were accepted (a file already waiting is not queued twice).
-    /// `originals` overrides the folder setting for this batch (the Compress folder dialog).
+    /// `rule` holds the settings chosen in the Compress folders window (`None`: the defaults).
     pub fn start_batch(
         &self,
         paths: Vec<PathBuf>,
         show_result: bool,
-        originals: Option<config::Originals>,
+        rule: Option<Arc<FolderRule>>,
+    ) -> usize {
+        let items = paths.into_iter().map(|p| (p, rule.clone())).collect();
+        self.start_batch_with(items, show_result)
+    }
+
+    /// Queues one batch whose files may each bring their own folder's settings (Compress
+    /// folders with several folders), so the whole run ends with one summary.
+    pub fn start_batch_with(
+        &self,
+        items: Vec<(PathBuf, Option<Arc<FolderRule>>)>,
+        show_result: bool,
     ) -> usize {
         let id = self.next_batch.fetch_add(1, Ordering::Relaxed) + 1;
         let mut accepted = 0;
-        for p in paths {
+        for (p, rule) in items {
             let mut job = Job::new(p, Origin::Batch { id }, Duration::ZERO);
-            job.originals = originals;
+            job.rule = rule;
             if self.queue.push(job) == Push::Queued {
                 accepted += 1;
             }
@@ -406,6 +418,15 @@ impl App {
     pub fn stop_running(&self, paths: &[PathBuf]) {
         for p in paths {
             self.progress.stop_requested(p);
+            self.engine.cancel(p);
+        }
+        self.post(WM_STATE);
+    }
+
+    /// Stops the given running items and takes them off the list once they have stopped.
+    pub fn remove_running(&self, paths: &[PathBuf]) {
+        for p in paths {
+            self.progress.remove_when_stopped(p);
             self.engine.cancel(p);
         }
         self.post(WM_STATE);
@@ -866,7 +887,11 @@ pub fn run_tray() -> i32 {
     let _ = APP.set(app.clone());
     app.restore_pauses();
     let tracker = app.progress.clone();
+    let stops = app.engine.clone();
     queue.set_observer(Arc::new(move |e: QueueEvent| {
+        if let QueueEvent::Queued(p, _) = &e {
+            stops.forget_stop(p); // a stop asked for an earlier run of this file is over
+        }
         tracker.on_queue(&e);
         if let Some(a) = APP.get()
             && matches!(e, QueueEvent::Started(_) | QueueEvent::Removed(_))

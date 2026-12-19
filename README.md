@@ -78,14 +78,16 @@ Hovering shows the same status line as the menu. **Left-click** opens the progre
 **right-click** opens the menu:
 
 ```
-Compressing: 12 of 40 done             Compress File...              Statistics...
-Show progress...                       Compress Folder...            Settings...
-Recent  >                              Copy Latest Optimized Image   Exit
-Resume (while paused)                  Copy Latest File Path
-Pause   >                              Open Output Folder
+Compressing: 12 of 40 done             Compress Files...             Statistics...
+Show progress...                       Compress Folders...           Settings...
+Recent  >                              Watched Folders  >            Exit
+Resume (while paused)                  Copy Latest Optimized Image
+Pause   >                              Copy Latest File Path
+                                       Open Output Folder
 ```
 
-*Recent* lists the last five results (click one to see it in its folder).
+*Recent* lists the last five results (click one to see it in its folder). *Watched Folders* lists
+the folders being watched: click one to stop watching it (after a yes), or add one.
 
 **Progress window.** Shows the current batch: a headline (*Compressing 13 of 40*), an overall bar,
 counts (done, running, waiting, failed, space saved) and the time left. The list shows every
@@ -94,25 +96,51 @@ ones with their result (*Smaller 1.2 MB -> 640 KB*, *Not changed*, *Skipped* or 
 reason in plain words). Select one or many rows (Ctrl+A, Shift, Ctrl) to:
 
 - **Run next** or **Run last** (right-click): change the order of waiting pictures;
-- **Remove** (Del): take waiting pictures out of the queue, or finished rows off the list;
+- **Remove** (Del): take waiting pictures out of the queue, stop running ones and take them off
+  the list, or take finished rows off the list;
 - **Retry**: run failed, stopped or skipped pictures again;
-- **Stop** (right-click): stop a picture that is being compressed;
+- **Stop** (right-click): stop a picture that is being compressed, also one still waiting for its
+  turn to start;
 - **Open**, **Show in folder**, **Copy path** (double-click, Enter, right-click).
 
 *Pause* (with the same choices as the tray, on its arrow) and *Stop all* act on the whole queue;
 *Clear finished* empties the list of results; *Show* filters it. Closing the window never stops
-the work. *Compress Folder* opens the window by itself.
+the work. *Compress Folders* opens the window by itself.
+
+**Compress Folders.** Opens a window where you add one or more folders (with the standard Windows
+picker, which remembers where you were, or by dragging folders in from Explorer), tick the ones to
+compress now, and give each its own settings:
+
+- **Include sub-folders**, **Quality**, **File type** and **Speed**;
+- **Skip pictures** under a size (KB) or over a size (MB), and **keep copies** only when they are
+  smaller by a percentage (empty boxes show and use the app's defaults);
+- **Save copies**: next to the original, in a sub-folder, in one folder, or mirrored into a folder;
+- **Name copies**: one of the usual patterns or your own;
+- **Originals**: stay where they are (default), move to a sub-folder beside them (name it),
+  move to a folder you choose (the folder structure is kept), or go to the Recycle Bin;
+- **Keep watching this folder with these settings**: adds it to watched folders (or updates them).
+
+Below the folder settings, *For all compressing* sets how many pictures are compressed at a time
+(1 to 8) and how long one picture may take; these are the same app settings as in *Settings*.
+Select several folders to change one setting on all of them at once; *Use these settings for all*
+copies every setting shown to the whole list. Each folder shows how many pictures it holds, counted
+in the background. Each folder starts with the settings it had last time, else its watched-folder
+settings, else the settings used last. *Start compressing* runs every ticked folder as one batch and
+opens the progress window; the results of the previous run make way for the new one (the tray's
+*Recent* menu keeps them). *Compress Files* picks pictures (several at once) with the same picker.
 
 **Originals.** By default MediaCompact never moves or deletes your pictures. In *Settings for this
-folder* (and in the *Compress folder* dialog) you can choose instead that, once a smaller copy is
-saved and checked, each original moves to an *Original* folder beside it, or goes to the Recycle
-Bin, where you can restore it. Choosing the Recycle Bin asks for confirmation. Originals are only
-moved after the copy is verified; if anything fails, or the drive has no Recycle Bin, the original
-stays where it is and the progress window says why.
+folder* and in *Compress Folders* you can choose instead that, once a smaller copy is saved and
+checked, each original moves to a sub-folder beside it (*Original* unless you name it), to a folder
+you choose, or to the Recycle Bin, where you can restore it. Choosing the Recycle Bin asks for
+confirmation. Originals are only moved after the copy is verified; moving to another drive copies,
+checks the copy, then removes the original. If anything fails, or the drive has no Recycle Bin, the
+original stays where it is and the progress window says why. Folders that hold moved originals are
+never compressed again.
 
 **Pause.** *Pause* pauses everything for 1, 5 or 10 minutes, until MediaCompact restarts, or until
 you resume. A timed pause ends by itself; *Until I resume* is remembered after a restart. The
-*Clipboard only*, *Watched folders only* and *Compress File and Folder only* submenus pause one
+*Clipboard only*, *Watched folders only* and *Compress Files and Folders only* submenus pause one
 area and let the others carry on. Work found during a pause waits and runs when it ends; copies
 made while the clipboard is paused are not picked up. The status line and the tray tooltip say
 what is paused and until when.
@@ -143,7 +171,7 @@ result as a file on demand.
 (`node_modules`, `.git`, `build` and similar by default), size limits, mode, format, and where outputs
 go (beside the original, a dedicated folder, a subfolder, or a mirrored tree). New files are
 processed once they have stopped changing; existing files are only processed when you ask
-(*Compress Folder* or `mediacompact batch`).
+(*Compress Folders* or `mediacompact batch`).
 
 To separate original screenshots from their optimized copies, open **Settings → Folders**, select
 your Screenshots folder, open **Folder settings**, and enable **After saving a copy, move the
@@ -153,9 +181,9 @@ moves into `Screenshots\Original`. MediaCompact skips the archive when watching 
 when subfolders are included. The move applies after a verified copy is saved for a watched file.
 If the archive already has that name, the incoming original gets a numbered name.
 
-MediaCompact never deletes an original. There is no option to delete originals; the only deletion is
-the folder rule's `retention_days`, which removes generated copies that the app wrote and that are
-still unchanged.
+MediaCompact never deletes an original for good. The only removal it offers is the Recycle Bin
+choice above, where you can restore it; the only deletion is the folder rule's `retention_days`,
+which removes generated copies that the app wrote and that are still unchanged.
 
 ### Command line
 

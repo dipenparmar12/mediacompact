@@ -1,29 +1,25 @@
 //! The hidden main window, tray icon and context menu.
 
 use super::{
-    App, TrayState, WM_BALLOON, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE, WM_TRAY, batch_dialog,
-    clipboard, icon, progress_ui, settings, win,
+    App, TrayState, WM_BALLOON, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE, WM_TRAY, clipboard,
+    compress_ui, icon, picker, progress_ui, settings, win,
 };
-use crate::config::{FolderRule, parse_hotkey};
+use crate::config::parse_hotkey;
 use crate::queue::{Area, Hold};
 use crate::storage::log;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
-};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
-    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, NIF_ICON, NIF_INFO, NIF_MESSAGE,
-    NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SHBrowseForFolderW,
-    SHGetPathFromIDListW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -51,7 +47,7 @@ const PAUSE_CHOICES: [&str; 5] = [
 const SCOPE_MENUS: [&str; 3] = [
     "Clipboard only",
     "Watched folders only",
-    "Compress File and Folder only",
+    "Compress Files and Folders only",
 ];
 const ID_FILE: usize = 1002;
 const ID_FOLDER: usize = 1003;
@@ -65,6 +61,12 @@ const ID_PROGRESS: usize = 1010;
 /// Recent results: `ID_RECENT_BASE + i` shows the i-th newest in its folder.
 const ID_RECENT_BASE: usize = 1200;
 const RECENT_COUNT: usize = 5;
+/// Watched folders: `ID_WATCHED_BASE + i` stops watching the i-th one (after a yes).
+const ID_WATCHED_BASE: usize = 1300;
+const WATCHED_MAX: usize = 40;
+const ID_WATCHED_END: usize = ID_WATCHED_BASE + WATCHED_MAX;
+const ID_WATCH_ADD: usize = 1011;
+const ID_WATCH_MANAGE: usize = 1012;
 const HOTKEY_ID: i32 = 1;
 const MOD_NOREPEAT: u32 = 0x4000;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
@@ -255,8 +257,9 @@ fn show_menu(app: &Arc<App>) {
         }
         item(MF_POPUP, pause_menu(app) as usize, "Pause");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        item(MF_STRING, ID_FILE, "Compress File...");
-        item(MF_STRING, ID_FOLDER, "Compress Folder...");
+        item(MF_STRING, ID_FILE, "Compress Files...");
+        item(MF_STRING, ID_FOLDER, "Compress Folders...");
+        item(MF_POPUP, watched_menu(app) as usize, "Watched Folders");
         item(MF_STRING, ID_COPY_IMAGE, "Copy Latest Optimized Image");
         item(MF_STRING, ID_COPY_PATH, "Copy Latest File Path");
         item(MF_STRING, ID_OPEN_OUT, "Open Output Folder");
@@ -279,45 +282,6 @@ fn show_menu(app: &Arc<App>) {
         );
         PostMessageW(app.hwnd(), WM_NULL, 0, 0);
         DestroyMenu(menu);
-    }
-}
-
-fn pick_file(owner: HWND) -> Option<PathBuf> {
-    let filter: Vec<u16> = "Images\0*.png;*.bmp;*.jpg;*.jpeg;*.webp\0All files\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let mut file = vec![0u16; 1024];
-    // SAFETY: OPENFILENAMEW is plain data; buffers outlive the modal call.
-    unsafe {
-        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
-        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-        ofn.hwndOwner = owner;
-        ofn.lpstrFilter = filter.as_ptr();
-        ofn.lpstrFile = file.as_mut_ptr();
-        ofn.nMaxFile = file.len() as u32;
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        (GetOpenFileNameW(&mut ofn) != 0).then(|| PathBuf::from(win::from_wide_buf(&file)))
-    }
-}
-
-pub fn pick_folder(owner: HWND, title: &str) -> Option<PathBuf> {
-    let t = win::wide(title);
-    let mut name = vec![0u16; 260];
-    // SAFETY: BROWSEINFOW is plain data; the returned PIDL is freed with CoTaskMemFree.
-    unsafe {
-        let mut bi: BROWSEINFOW = std::mem::zeroed();
-        bi.hwndOwner = owner;
-        bi.pszDisplayName = name.as_mut_ptr();
-        bi.lpszTitle = t.as_ptr();
-        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-        let pidl = SHBrowseForFolderW(&bi);
-        if pidl.is_null() {
-            return None;
-        }
-        let mut path = vec![0u16; 1024];
-        let ok = SHGetPathFromIDListW(pidl, path.as_mut_ptr()) != 0;
-        CoTaskMemFree(pidl.cast());
-        ok.then(|| PathBuf::from(win::from_wide_buf(&path)))
     }
 }
 
@@ -411,12 +375,12 @@ fn statistics(app: &Arc<App>) {
 }
 
 /// Tells the user that a new Compress File or Folder will wait for the pause to end.
-fn batches_paused_note(app: &App) {
+pub(super) fn batches_paused_note(app: &App) {
     if let Some(hold) = app.queue.hold(Area::Batches) {
         win::info(
             app.hwnd(),
             &format!(
-                "Compress File and Folder is paused {}. These pictures will be compressed when the pause ends.",
+                "Compressing files and folders is paused {}. These pictures will be compressed when the pause ends.",
                 super::hold_text(hold)
             ),
             "MediaCompact",
@@ -482,6 +446,58 @@ fn recent_items(app: &App) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// The Watched Folders submenu: each watched folder (click to stop watching it), and the ways
+/// to add one or change their settings.
+unsafe fn watched_menu(app: &App) -> HMENU {
+    // SAFETY: standard menu construction; the parent menu owns and destroys it.
+    unsafe {
+        let menu = CreatePopupMenu();
+        let add = |flags: u32, id: usize, text: &str| {
+            let w = win::wide(text.replace('&', "&&"));
+            AppendMenuW(menu, flags, id, w.as_ptr());
+        };
+        let cfg = app.engine.config();
+        if cfg.folders.is_empty() {
+            add(MF_STRING | MF_GRAYED | MF_DISABLED, 0, "No folders watched");
+        } else {
+            add(
+                MF_STRING | MF_GRAYED | MF_DISABLED,
+                0,
+                "Click a folder to stop watching it:",
+            );
+        }
+        for (i, r) in cfg.folders.iter().take(WATCHED_MAX).enumerate() {
+            let label = if r.enabled {
+                r.path.clone()
+            } else {
+                format!("{} (turned off)", r.path)
+            };
+            add(MF_STRING, ID_WATCHED_BASE + i, &label);
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        add(MF_STRING, ID_WATCH_ADD, "Watch a Folder...");
+        add(MF_STRING, ID_WATCH_MANAGE, "Folder Settings...");
+        menu
+    }
+}
+
+/// Adds or removes a watched folder and saves the settings file at once.
+fn change_watched(app: &Arc<App>, change: impl FnOnce(&mut Vec<crate::config::FolderRule>)) {
+    let mut cfg = (*app.engine.config()).clone();
+    change(&mut cfg.folders);
+    match cfg.validate().and_then(|()| cfg.save(&app.cfg_path)) {
+        Ok(()) => app.apply_config(cfg),
+        Err(e) => {
+            win::message_box(
+                app.hwnd(),
+                &format!("The watched folders could not be changed:\n\n{e}"),
+                "MediaCompact",
+                win::MB_ICONWARNING,
+            );
+        }
+    }
+}
+
 /// The Recent submenu: the last few results, and the way to see all of them.
 unsafe fn recent_menu(app: &App) -> HMENU {
     // SAFETY: standard menu construction; the parent menu owns and destroys it.
@@ -523,41 +539,46 @@ fn on_command(app: &Arc<App>, id: usize) {
             }
         }
         ID_FILE => {
-            if let Some(p) = pick_file(hwnd) {
+            let files = picker::pick(hwnd, picker::Purpose::CompressFiles, None);
+            if !files.is_empty() {
                 batches_paused_note(app);
-                app.start_batch(vec![p], true, None);
+                app.start_batch(files, true, None);
             }
         }
-        ID_FOLDER => {
-            if let Some(dir) = pick_folder(hwnd, "Choose a folder to optimize") {
-                // A watched folder starts with its own choice for originals.
-                let watched = app
-                    .engine
-                    .config()
-                    .folders
-                    .iter()
-                    .find(|r| r.path.eq_ignore_ascii_case(&dir.display().to_string()))
-                    .map(|r| r.originals())
-                    .unwrap_or_default();
-                let Some((recursive, originals)) = batch_dialog::ask(hwnd, &dir, watched) else {
-                    return;
-                };
-                let rule = FolderRule {
-                    recursive,
-                    ..FolderRule::new(dir.display().to_string())
-                };
-                let mut files = Vec::new();
-                crate::engine::scan(&rule, &dir, &mut files);
-                // Originals already moved aside by MediaCompact are never compressed again.
-                files.retain(|f| !crate::storage::archive::contains(f));
-                files.sort();
-                if files.is_empty() {
-                    win::info(hwnd, "No supported images found.", "MediaCompact");
-                } else {
-                    batches_paused_note(app);
-                    app.start_batch(files, true, Some(originals));
-                    progress_ui::open(app); // a folder can take a while: show it working
-                }
+        ID_FOLDER => compress_ui::open(app, Vec::new()),
+        // While Settings is open its own list is the one being edited: changes go there.
+        ID_WATCH_ADD | ID_WATCH_MANAGE | ID_WATCHED_BASE..ID_WATCHED_END if settings::is_open() => {
+            settings::open_folders(app)
+        }
+        ID_WATCH_MANAGE => settings::open_folders(app),
+        ID_WATCH_ADD => {
+            if let Some(dir) = picker::folder(hwnd, picker::Purpose::WatchFolder, None) {
+                let path = dir.display().to_string();
+                change_watched(app, |folders| {
+                    if !folders.iter().any(|f| f.path.eq_ignore_ascii_case(&path)) {
+                        folders.push(crate::config::FolderRule::new(path));
+                    }
+                });
+            }
+        }
+        ID_WATCHED_BASE..ID_WATCHED_END => {
+            let Some(path) = app
+                .engine
+                .config()
+                .folders
+                .get(id - ID_WATCHED_BASE)
+                .map(|r| r.path.clone())
+            else {
+                return;
+            };
+            if win::ask(
+                hwnd,
+                &format!(
+                    "Stop watching this folder?\n\n{path}\n\nIts pictures and the copies already made stay as they are."
+                ),
+                "Watched Folders",
+            ) {
+                change_watched(app, |folders| folders.retain(|f| f.path != path));
             }
         }
         ID_COPY_IMAGE => copy_latest(app, false),
@@ -701,7 +722,10 @@ pub fn run(app: &Arc<App>) -> i32 {
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if !settings::pre_translate(&msg) && !progress_ui::pre_translate(&msg) {
+            if !settings::pre_translate(&msg)
+                && !progress_ui::pre_translate(&msg)
+                && !compress_ui::pre_translate(&msg)
+            {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

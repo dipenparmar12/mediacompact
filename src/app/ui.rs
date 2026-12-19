@@ -341,37 +341,72 @@ pub fn preset_index(mode: Mode, reduction: u32) -> usize {
 }
 
 /// The choices for what happens to originals, in the order of the combo boxes that offer them.
-pub const ORIGINALS: [(&str, crate::config::Originals); 3] = [
-    (
-        "Stay where they are (recommended)",
-        crate::config::Originals::Keep,
-    ),
-    (
-        "Move to an Original folder beside them",
-        crate::config::Originals::Archive,
-    ),
-    (
-        "Go to the Recycle Bin",
-        crate::config::Originals::RecycleBin,
-    ),
+/// The text box beside the combo holds the sub-folder name (1) or the folder path (2).
+pub const ORIGINALS: [&str; 4] = [
+    "Stay where they are (recommended)",
+    "Move to a sub-folder beside them (name)",
+    "Move to a folder I choose (path)",
+    "Go to the Recycle Bin",
 ];
+pub const ORIGINALS_SUBFOLDER: usize = 1;
+pub const ORIGINALS_FOLDER: usize = 2;
+pub const ORIGINALS_RECYCLE: usize = 3;
 
-pub fn originals_index(o: crate::config::Originals) -> usize {
-    ORIGINALS.iter().position(|(_, v)| *v == o).unwrap_or(0)
+pub fn originals_index(r: &crate::config::FolderRule) -> usize {
+    use crate::config::{ArchiveTo, Originals};
+    match (r.originals(), r.archive_target()) {
+        (Originals::Keep, _) => 0,
+        (Originals::Archive, ArchiveTo::Subfolder { .. }) => ORIGINALS_SUBFOLDER,
+        (Originals::Archive, ArchiveTo::Folder { .. }) => ORIGINALS_FOLDER,
+        (Originals::RecycleBin, _) => ORIGINALS_RECYCLE,
+    }
 }
 
-/// One plain sentence on what the choice does, shown under the combo box.
-pub fn originals_note(o: crate::config::Originals) -> &'static str {
-    match o {
-        crate::config::Originals::Keep => {
-            "Originals are never moved or deleted. Smaller copies are saved as well."
+/// What the text box beside the combo shows for this rule.
+pub fn originals_text(r: &crate::config::FolderRule) -> String {
+    match r.archive_target() {
+        crate::config::ArchiveTo::Subfolder { name } => name,
+        crate::config::ArchiveTo::Folder { path } => path,
+    }
+}
+
+/// Writes combo choice `i` and the text box into the rule.
+pub fn apply_originals(r: &mut crate::config::FolderRule, i: usize, text: &str) {
+    use crate::config::{ArchiveTo, Originals};
+    let text = text.trim().to_string();
+    match i {
+        ORIGINALS_SUBFOLDER => {
+            r.set_originals(Originals::Archive);
+            r.archive_to = Some(ArchiveTo::Subfolder {
+                name: if text.is_empty() || text.contains(['\\', '/', ':']) {
+                    crate::config::ORIGINAL_DIR.into()
+                } else {
+                    text
+                },
+            });
         }
-        crate::config::Originals::Archive => {
-            "Once its smaller copy is saved and checked, each original moves to an \"Original\" folder beside it, under the same name."
+        ORIGINALS_FOLDER => {
+            r.set_originals(Originals::Archive);
+            r.archive_to = Some(ArchiveTo::Folder { path: text });
         }
-        crate::config::Originals::RecycleBin => {
+        ORIGINALS_RECYCLE => r.set_originals(Originals::RecycleBin),
+        _ => r.set_originals(Originals::Keep),
+    }
+}
+
+/// One plain sentence on what choice `i` does, shown under the combo box.
+pub fn originals_note(i: usize) -> &'static str {
+    match i {
+        ORIGINALS_SUBFOLDER => {
+            "Once its smaller copy is saved and checked, each original moves into a sub-folder with this name beside it."
+        }
+        ORIGINALS_FOLDER => {
+            "Once its smaller copy is saved and checked, each original moves to this folder (any drive), keeping its sub-folder."
+        }
+        ORIGINALS_RECYCLE => {
             "Once its smaller copy is saved and checked, each original goes to the Recycle Bin, where you can restore it. On network and USB drives originals are kept."
         }
+        _ => "Originals are never moved or deleted. Smaller copies are saved as well.",
     }
 }
 
