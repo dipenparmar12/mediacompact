@@ -23,10 +23,10 @@ use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
 const MARKER: &str = ".mediacompact-originals";
 
 /// Managed archives stay excluded even if the rule is removed or their parent is watched elsewhere.
-/// Any folder MediaCompact moved originals into holds a marker file, whatever its name.
+/// Any folder MediaCompact moved originals into holds a marker file, whatever its name. `path`
+/// is a file or a folder; a folder that holds the marker counts as inside.
 pub fn contains(path: &Path) -> bool {
     path.ancestors()
-        .skip(1)
         .any(|ancestor| fs::symlink_metadata(ancestor.join(MARKER)).is_ok_and(|m| m.is_file()))
 }
 
