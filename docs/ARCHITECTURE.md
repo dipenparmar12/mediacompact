@@ -141,7 +141,7 @@ already do everything MediaCompact can.
 
 All state is under `%LOCALAPPDATA%\MediaCompact` (or `data\` beside the exe in portable mode):
 `config.json`, `index.json` (history, dedup keys, statistics), `cache\` (clipboard copies, prefix
-`clip-`), `logs\`. The Statistics window and `mediacompact status` report separately: bytes of
+`clip-`), `logs\`, and `pause.json` (only while an area is paused *until you resume*). The Statistics window and `mediacompact status` report separately: bytes of
 originals compressed, bytes of optimized copies, transfer size saved (original minus copy; **not**
 reclaimed disk), extra disk used by permanent copies against its budget, and cache use.
 

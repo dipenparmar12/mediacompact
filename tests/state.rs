@@ -1,7 +1,7 @@
 //! Queue, resource governor, dedup index and cache cleanup.
 
 use mediacompact::config::{BatterySaverAction, Config};
-use mediacompact::queue::{Job, Origin, Push, Queue, Work};
+use mediacompact::queue::{Area, Hold, Job, Origin, Push, Queue, Work};
 use mediacompact::resources::{Decision, Snapshot, decide};
 use mediacompact::storage::cache::{self, CACHE_PREFIX};
 use mediacompact::storage::index::{Entry, Index, hash_bytes, hash_file, now_secs};
@@ -105,6 +105,96 @@ fn pause_blocks_consumers_until_resume_and_shutdown_releases_them() {
     std::thread::sleep(Duration::from_millis(100));
     q.shutdown();
     assert!(t.join().unwrap());
+}
+
+#[test]
+fn timed_pause_ends_by_itself_and_releases_the_waiting_job() {
+    let q = Arc::new(Queue::new(8));
+    q.pause(
+        &Area::ALL,
+        Hold::Until(Instant::now() + Duration::from_millis(300)),
+    );
+    assert!(q.stats().paused);
+    assert!(q.stats().resumes_in_secs.is_some());
+    q.push(job("D:\\w\\a.png", 0));
+    let q2 = q.clone();
+    let t = std::thread::spawn(move || matches!(q2.pop(), Some(Work::Job(_))));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!t.is_finished(), "nothing runs during the pause");
+    assert!(t.join().unwrap(), "the job runs once the pause ends");
+    let s = q.stats();
+    assert!(!s.paused && s.resumes_in_secs.is_none());
+}
+
+#[test]
+fn resuming_early_cancels_a_timed_pause() {
+    let q = Queue::new(8);
+    q.pause(
+        &Area::ALL,
+        Hold::Until(Instant::now() + Duration::from_secs(600)),
+    );
+    q.resume(&Area::ALL);
+    assert!(!q.is_paused(Area::Clipboard));
+    assert!(q.stats().resumes_in_secs.is_none());
+}
+
+#[test]
+fn pausing_one_area_holds_only_its_jobs() {
+    let q = Arc::new(Queue::new(8));
+    q.pause(&[Area::Folders], Hold::Resume);
+    q.push(job("D:\\w\\folder.png", 0));
+    q.push(Job::new(
+        PathBuf::from("C:\\cache\\clip.png"),
+        Origin::Clipboard { seq: 7 },
+        Duration::ZERO,
+    ));
+    let Some(Work::Job(first)) = q.pop() else {
+        panic!()
+    };
+    assert_eq!(first.origin, Origin::Clipboard { seq: 7 });
+    let s = q.stats();
+    assert!(s.paused_folders && !s.paused_clipboard && !s.paused);
+    let q2 = q.clone();
+    let t = std::thread::spawn(move || q2.pop().is_some());
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !t.is_finished(),
+        "the folder job waits while folders are paused"
+    );
+    q.resume(&[Area::Folders]);
+    assert!(t.join().unwrap());
+}
+
+#[test]
+fn catch_up_scans_wait_while_folders_are_paused() {
+    let q = Arc::new(Queue::new(8));
+    q.pause(&[Area::Folders], Hold::Restart);
+    q.mark_overflow("D:\\w", SystemTime::now());
+    let q2 = q.clone();
+    let t = std::thread::spawn(move || matches!(q2.pop(), Some(Work::Reconcile(_))));
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!t.is_finished());
+    q.resume(&[Area::Folders]);
+    assert!(t.join().unwrap());
+}
+
+#[test]
+fn wait_while_paused_returns_when_the_area_resumes() {
+    let q = Arc::new(Queue::new(8));
+    q.pause(
+        &[Area::Batches],
+        Hold::Until(Instant::now() + Duration::from_millis(200)),
+    );
+    assert!(!q.is_paused(Area::Clipboard));
+    let started = Instant::now();
+    assert!(q.wait_while_paused(Area::Batches));
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    q.pause(&[Area::Batches], Hold::Resume);
+    let q2 = q.clone();
+    let t = std::thread::spawn(move || q2.wait_while_paused(Area::Batches));
+    std::thread::sleep(Duration::from_millis(100));
+    q.shutdown();
+    assert!(!t.join().unwrap(), "shutdown releases a waiting batch");
 }
 
 #[test]

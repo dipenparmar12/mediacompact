@@ -49,10 +49,24 @@ enum Command {
     },
     /// Show the running instance's state
     Status,
-    /// Pause compression in the running instance
-    Pause,
+    /// Pause compression in the running instance (until it restarts, unless told otherwise)
+    Pause {
+        /// Resume by itself after this many minutes (for example 1, 5 or 10)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1440), conflicts_with = "until")]
+        minutes: Option<u32>,
+        /// restart: until MediaCompact restarts; resume: until `mediacompact resume`, also after a restart
+        #[arg(long, value_parser = ["restart", "resume"])]
+        until: Option<String>,
+        /// Pause only this area instead of everything
+        #[arg(long, value_parser = ["clipboard", "folders", "batches"])]
+        only: Option<String>,
+    },
     /// Resume compression in the running instance
-    Resume,
+    Resume {
+        /// Resume only this area
+        #[arg(long, value_parser = ["clipboard", "folders", "batches"])]
+        only: Option<String>,
+    },
     /// Cache maintenance
     Cache {
         #[command(subcommand)]
@@ -134,8 +148,19 @@ pub fn run() -> ExitCode {
         Command::Doctor { show_paths } => doctor(&loaded, &cfg_path, show_paths, json),
         Command::Start => start(),
         Command::Status => simple(&Req::Status, json),
-        Command::Pause => simple(&Req::Pause, json),
-        Command::Resume => simple(&Req::Resume, json),
+        Command::Pause {
+            minutes,
+            until,
+            only,
+        } => simple(
+            &Req::Pause {
+                minutes,
+                until,
+                only,
+            },
+            json,
+        ),
+        Command::Resume { only } => simple(&Req::Resume { only }, json),
         Command::Stop => simple(&Req::Exit, json),
         Command::Cache {
             action: CacheAction::Clean,

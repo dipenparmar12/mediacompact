@@ -73,11 +73,18 @@ watch your Screenshots folder, optimize clipboard images, start with Windows. Th
 
 ```
 Status: Idle, watching 1 folder(s)      Compress File...         Statistics...
-Pause / Resume                          Compress Folder...       Settings...
-                                        Copy Latest Optimized Image   Exit
+Resume (while paused)                   Compress Folder...       Settings...
+Pause  >                                Copy Latest Optimized Image   Exit
                                         Copy Latest File Path
                                         Open Output Folder
 ```
+
+**Pause.** *Pause* pauses everything for 1, 5 or 10 minutes, until MediaCompact restarts, or until
+you resume. A timed pause ends by itself; *Until I resume* is remembered after a restart. The
+*Clipboard only*, *Watched folders only* and *Compress File and Folder only* submenus pause one
+area and let the others carry on. Work found during a pause waits and runs when it ends; copies
+made while the clipboard is paused are not picked up. The status line and the tray tooltip say
+what is paused and until when.
 
 **Paste a screenshot as a file.**
 
@@ -126,6 +133,9 @@ mediacompact compress shot.png                # writes shot_compressed.png besid
 mediacompact compress shot.png --json --dry-run
 mediacompact batch D:\Screenshots --recursive --output D:\Optimized
 mediacompact status | pause | resume | stop
+mediacompact pause --minutes 5                # resumes by itself after 5 minutes
+mediacompact pause --until resume --only clipboard   # also: --only folders | batches
+mediacompact resume --only clipboard
 mediacompact cache clean
 mediacompact config validate
 mediacompact doctor                           # checks config, worker, resources, instance

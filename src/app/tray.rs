@@ -6,6 +6,7 @@ use super::{
 };
 use crate::config::{FolderRule, parse_hotkey};
 use crate::engine::Overrides;
+use crate::queue::{Area, Hold};
 use crate::storage::log;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,14 +28,32 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DispatchMessageW, GetCursorPos, GetMessageW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLIPBOARDUPDATE,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    DispatchMessageW, GetCursorPos, GetMessageW, HMENU, MF_DISABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WM_CLIPBOARDUPDATE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 
-const ID_PAUSE: usize = 1001;
+/// Resumes everything that is paused.
+const ID_RESUME: usize = 1001;
+/// Pause items: `ID_PAUSE_BASE + 10 * scope + choice`, where scope 0 is everything and
+/// 1..=3 are `Area::ALL` in order, and choice indexes `PAUSE_CHOICES`; choice 9 resumes that area.
+const ID_PAUSE_BASE: usize = 1100;
+const ID_PAUSE_LAST: usize = ID_PAUSE_BASE + 39;
+const RESUME_CHOICE: usize = 9;
+const PAUSE_CHOICES: [&str; 5] = [
+    "For 1 minute",
+    "For 5 minutes",
+    "For 10 minutes",
+    "Until MediaCompact restarts",
+    "Until I resume",
+];
+const SCOPE_MENUS: [&str; 3] = [
+    "Clipboard only",
+    "Watched folders only",
+    "Compress File and Folder only",
+];
 const ID_FILE: usize = 1002;
 const ID_FOLDER: usize = 1003;
 const ID_COPY_IMAGE: usize = 1004;
@@ -60,12 +79,68 @@ fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 fn set_tip(app: &App, d: &mut NOTIFYICONDATAW) {
-    let tip = if app.queue.stats().paused {
-        "MediaCompact (paused)"
-    } else {
-        "MediaCompact"
+    let tip = match app.pause_summary() {
+        Some(p) => format!("MediaCompact: {p}"),
+        None => "MediaCompact".into(),
     };
-    win::fill_wide(&mut d.szTip, tip);
+    win::fill_wide(&mut d.szTip, &tip);
+}
+
+/// The scope's areas: 0 is everything, 1..=3 one area each.
+fn scope_areas(scope: usize) -> Vec<Area> {
+    match scope {
+        0 => Area::ALL.to_vec(),
+        n => vec![Area::ALL[n - 1]],
+    }
+}
+
+fn hold_for(choice: usize) -> Option<Hold> {
+    let minutes =
+        |m: u64| Hold::Until(std::time::Instant::now() + std::time::Duration::from_secs(m * 60));
+    match choice {
+        0 => Some(minutes(1)),
+        1 => Some(minutes(5)),
+        2 => Some(minutes(10)),
+        3 => Some(Hold::Restart),
+        4 => Some(Hold::Resume),
+        _ => None,
+    }
+}
+
+/// The Pause submenu: the five lengths for everything, then one submenu per area.
+/// SAFETY (caller): standard menu construction; the returned menu is owned by its parent.
+unsafe fn pause_menu(app: &App) -> HMENU {
+    // SAFETY: as documented above.
+    unsafe {
+        let add = |menu: HMENU, flags: u32, id: usize, text: &str| {
+            let w = win::wide(text);
+            AppendMenuW(menu, flags, id, w.as_ptr());
+        };
+        let fill = |menu: HMENU, scope: usize| {
+            for (choice, text) in PAUSE_CHOICES.iter().enumerate() {
+                add(menu, MF_STRING, ID_PAUSE_BASE + 10 * scope + choice, text);
+            }
+        };
+        let top = CreatePopupMenu();
+        fill(top, 0);
+        AppendMenuW(top, MF_SEPARATOR, 0, std::ptr::null());
+        for (i, name) in SCOPE_MENUS.iter().enumerate() {
+            let scope = i + 1;
+            let sub = CreatePopupMenu();
+            if app.queue.is_paused(Area::ALL[i]) {
+                add(
+                    sub,
+                    MF_STRING,
+                    ID_PAUSE_BASE + 10 * scope + RESUME_CHOICE,
+                    "Resume",
+                );
+                AppendMenuW(sub, MF_SEPARATOR, 0, std::ptr::null());
+            }
+            fill(sub, scope);
+            add(top, MF_POPUP, sub as usize, name);
+        }
+        top
+    }
 }
 
 fn add_icon(app: &App) {
@@ -139,11 +214,11 @@ fn show_menu(app: &Arc<App>) {
                 &format!("Last problem: {short}"),
             );
         }
-        item(
-            MF_STRING,
-            ID_PAUSE,
-            if st.queue.paused { "Resume" } else { "Pause" },
-        );
+        let q = &st.queue;
+        if q.paused_clipboard || q.paused_folders || q.paused_batches {
+            item(MF_STRING, ID_RESUME, "Resume");
+        }
+        item(MF_POPUP, pause_menu(app) as usize, "Pause");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         item(MF_STRING, ID_FILE, "Compress File...");
         item(MF_STRING, ID_FOLDER, "Compress Folder...");
@@ -300,15 +375,37 @@ fn statistics(app: &Arc<App>) {
     win::info(app.hwnd(), &t, "MediaCompact statistics");
 }
 
+/// Tells the user that a new Compress File or Folder will wait for the pause to end.
+fn batches_paused_note(app: &App) {
+    if let Some(hold) = app.queue.hold(Area::Batches) {
+        win::info(
+            app.hwnd(),
+            &format!(
+                "Compress File and Folder is paused {}. These pictures will be compressed when the pause ends.",
+                super::hold_text(hold)
+            ),
+            "MediaCompact",
+        );
+    }
+}
+
 fn on_command(app: &Arc<App>, id: usize) {
     let hwnd = app.hwnd();
     match id {
-        ID_PAUSE => {
-            let paused = app.queue.stats().paused;
-            app.set_paused(!paused);
+        ID_RESUME => app.resume(&Area::ALL),
+        ID_PAUSE_BASE..=ID_PAUSE_LAST => {
+            let (scope, choice) = ((id - ID_PAUSE_BASE) / 10, (id - ID_PAUSE_BASE) % 10);
+            if scope <= SCOPE_MENUS.len() {
+                if choice == RESUME_CHOICE {
+                    app.resume(&scope_areas(scope));
+                } else if let Some(hold) = hold_for(choice) {
+                    app.pause(&scope_areas(scope), hold);
+                }
+            }
         }
         ID_FILE => {
             if let Some(p) = pick_file(hwnd) {
+                batches_paused_note(app);
                 app.spawn_manual(vec![p], Overrides::default(), true);
             }
         }
@@ -325,6 +422,7 @@ fn on_command(app: &Arc<App>, id: usize) {
                 if files.is_empty() {
                     win::info(hwnd, "No supported images found.", "MediaCompact");
                 } else {
+                    batches_paused_note(app);
                     app.spawn_manual(files, Overrides::default(), true);
                 }
             }

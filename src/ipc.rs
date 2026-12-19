@@ -38,8 +38,20 @@ const GENERIC_READ_WRITE: u32 = 0xC000_0000;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Req {
     Status,
-    Pause,
-    Resume,
+    /// Pause everything, or one area (`only`: clipboard, folders or batches), for `minutes`,
+    /// or `until` "restart" (the default) or "resume".
+    Pause {
+        #[serde(default)]
+        minutes: Option<u32>,
+        #[serde(default)]
+        until: Option<String>,
+        #[serde(default)]
+        only: Option<String>,
+    },
+    Resume {
+        #[serde(default)]
+        only: Option<String>,
+    },
     Compress {
         path: PathBuf,
         format: Option<String>,

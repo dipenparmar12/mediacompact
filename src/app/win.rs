@@ -108,3 +108,48 @@ pub fn screenshots_folder() -> Option<PathBuf> {
             .map(|u| PathBuf::from(u).join("Pictures").join("Screenshots"))
     })
 }
+
+/// The local wall-clock time `after` from now, in the user's own time format without seconds
+/// (for example "2:35 PM" or "14:35").
+pub fn clock_after(after: std::time::Duration) -> String {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    const UNIX_TO_FILETIME_100NS: u128 = 116_444_736_000_000_000;
+    let at = std::time::SystemTime::now() + after;
+    let ticks = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        / 100
+        + UNIX_TO_FILETIME_100NS;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let fallback = || format!("in {} min", after.as_secs().div_ceil(60).max(1));
+    // SAFETY: plain conversions on stack values; the output buffer length is passed.
+    unsafe {
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        if FileTimeToSystemTime(&ft, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
+        {
+            return fallback();
+        }
+        let mut buf = [0u16; 64];
+        let n = GetTimeFormatEx(
+            std::ptr::null(),
+            TIME_NOSECONDS,
+            &local,
+            std::ptr::null(),
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+        );
+        if n > 1 {
+            String::from_utf16_lossy(&buf[..n as usize - 1])
+        } else {
+            fallback()
+        }
+    }
+}

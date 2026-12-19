@@ -3,7 +3,7 @@
 //! Bounded retries handle a clipboard locked by another program.
 
 use super::{App, win};
-use crate::queue::{Job, Origin};
+use crate::queue::{Area, Job, Origin};
 use crate::storage::{index, log};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -178,7 +178,7 @@ pub fn on_update(app: &Arc<App>) {
         return; // our own write
     }
     let cfg = app.engine.config();
-    if !cfg.clipboard.enabled || app.queue.stats().paused {
+    if !cfg.clipboard.enabled || app.queue.is_paused(Area::Clipboard) {
         return;
     }
     if !has_image_formats() && !has_files() {

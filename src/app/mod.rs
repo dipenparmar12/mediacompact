@@ -16,10 +16,10 @@ use crate::config::{self, Config, FolderRule};
 use crate::engine::{Engine, Overrides};
 use crate::ipc::{self, Req, Resp};
 use crate::job::Report;
-use crate::queue::{Job, Origin, Queue};
+use crate::queue::{Area, Hold, Job, Origin, Queue};
 use crate::storage::log;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND};
@@ -35,6 +35,8 @@ pub const WM_BALLOON: u32 = WM_APP + 5;
 pub const WM_STATE: u32 = WM_APP + 6;
 
 const BALLOON_MIN_INTERVAL: Duration = Duration::from_secs(15);
+/// Areas paused until the user resumes, kept across restarts (data folder).
+const PAUSE_FILE: &str = "pause.json";
 
 pub struct App {
     pub engine: Arc<Engine>,
@@ -49,6 +51,8 @@ pub struct App {
     balloon: Mutex<Option<(String, String)>>,
     last_balloon: Mutex<Option<Instant>>,
     dispatchers: AtomicUsize,
+    /// Bumped on every pause or resume, so a pause timer knows whether its pause still stands.
+    pause_gen: AtomicU64,
     /// A config file that failed validation at start: saving settings must back it up first.
     pub config_was_invalid: bool,
 }
@@ -157,25 +161,120 @@ impl App {
         }
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        self.queue.set_paused(paused);
-        if paused {
-            // Running workers finish normally; nothing new starts until resumed.
-            log::info("paused");
-        } else {
-            log::info("resumed");
+    /// Pauses some areas. Running work finishes normally; nothing new starts in a paused area,
+    /// and its queued work waits. A timed pause ends by itself; a pause until the user resumes
+    /// is saved so it survives a restart.
+    pub fn pause(self: &Arc<Self>, areas: &[Area], hold: Hold) {
+        self.queue.pause(areas, hold);
+        let generation = self.pause_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.save_pauses();
+        log::info(&format!("paused {} {}", areas_text(areas), hold_text(hold)));
+        if let Hold::Until(end) = hold {
+            let app = self.clone();
+            std::thread::Builder::new()
+                .name("pause-timer".into())
+                .spawn(move || {
+                    let left = end.saturating_duration_since(Instant::now());
+                    std::thread::sleep(left + Duration::from_millis(50));
+                    if app.pause_gen.load(Ordering::Relaxed) == generation {
+                        log::info("timed pause ended; resumed");
+                    }
+                    app.post(WM_STATE);
+                })
+                .ok();
         }
         self.post(WM_STATE);
+    }
+
+    /// Ends the pause of some areas, timed or not.
+    pub fn resume(&self, areas: &[Area]) {
+        self.queue.resume(areas);
+        self.pause_gen.fetch_add(1, Ordering::Relaxed);
+        self.save_pauses();
+        log::info(&format!("resumed {}", areas_text(areas)));
+        self.post(WM_STATE);
+    }
+
+    fn save_pauses(&self) {
+        let kept: Vec<Area> = Area::ALL
+            .into_iter()
+            .filter(|a| self.queue.hold(*a) == Some(Hold::Resume))
+            .collect();
+        let path = self.engine.data_dir.join(PAUSE_FILE);
+        let result = if kept.is_empty() {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            std::fs::write(&path, serde_json::to_vec(&kept).unwrap_or_default())
+        };
+        if let Err(e) = result {
+            log::warn(&format!("could not save the pause: {e}"));
+        }
+    }
+
+    /// Puts back a pause the user chose to keep until they resume.
+    fn restore_pauses(&self) {
+        let path = self.engine.data_dir.join(PAUSE_FILE);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let areas: Vec<Area> = serde_json::from_slice(&bytes).unwrap_or_default();
+        if !areas.is_empty() {
+            self.queue.pause(&areas, Hold::Resume);
+            log::info(&format!("still paused: {}", areas_text(&areas)));
+        }
+    }
+
+    /// What is paused and until when, in plain words; `None` when nothing is paused.
+    pub fn pause_summary(&self) -> Option<String> {
+        let mut groups: Vec<(Hold, Vec<Area>)> = Vec::new();
+        for a in Area::ALL {
+            let Some(h) = self.queue.hold(a) else {
+                continue;
+            };
+            match groups.iter_mut().find(|(g, _)| *g == h) {
+                Some((_, areas)) => areas.push(a),
+                None => groups.push((h, vec![a])),
+            }
+        }
+        if groups.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = groups
+            .iter()
+            .map(|(h, areas)| {
+                if areas.len() == Area::ALL.len() {
+                    format!("Paused {}", hold_text(*h))
+                } else {
+                    let mut who = areas_text(areas);
+                    if let Some(c) = who.get(..1) {
+                        who = c.to_uppercase() + &who[1..];
+                    }
+                    format!("{who} paused {}", hold_text(*h))
+                }
+            })
+            .collect();
+        Some(parts.join("; "))
     }
 
     pub fn status_line(&self) -> String {
         let s = self.engine.status(self.queue.stats(), self.watched_count());
         let q = &s.queue;
-        match s.state.as_str() {
-            "paused" => format!("Paused ({} waiting)", q.queued),
+        let pause = self.pause_summary();
+        let base = match s.state.as_str() {
+            "paused" => {
+                let what = pause.as_deref().unwrap_or("Paused");
+                return format!("{what} ({} waiting)", q.queued);
+            }
             "suspended" => format!("Waiting: {}", s.reason.unwrap_or_default()),
             "monitoring" => format!("Compressing... ({} waiting)", q.queued),
             _ => format!("Idle, watching {} folder(s)", s.watched_folders),
+        };
+        match pause {
+            Some(p) => format!("{base}. {p}"),
+            None => base,
         }
     }
 
@@ -183,14 +282,52 @@ impl App {
     pub fn spawn_manual(self: &Arc<Self>, paths: Vec<PathBuf>, ov: Overrides, show_result: bool) {
         let app = self.clone();
         std::thread::spawn(move || {
-            let reports: Vec<Report> = paths
-                .iter()
-                .map(|p| app.engine.run_manual(p, &ov))
-                .collect();
+            let mut reports: Vec<Report> = Vec::new();
+            for p in &paths {
+                // A pause of Compress File and Folder holds the rest of the batch until it ends.
+                if !app.queue.wait_while_paused(Area::Batches) {
+                    return;
+                }
+                reports.push(app.engine.run_manual(p, &ov));
+            }
             if show_result {
                 win::info(std::ptr::null_mut(), &summarize(&reports), "MediaCompact");
             }
         });
+    }
+}
+
+/// "everything", or the areas joined in plain words ("clipboard and watched folders").
+pub fn areas_text(areas: &[Area]) -> String {
+    if Area::ALL.iter().all(|a| areas.contains(a)) {
+        return "everything".into();
+    }
+    let names: Vec<&str> = areas.iter().map(|a| a.label()).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => (*one).into(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// When a pause ends, in plain words.
+pub fn hold_text(hold: Hold) -> String {
+    match hold {
+        Hold::Until(t) => format!(
+            "until {}",
+            win::clock_after(t.saturating_duration_since(Instant::now()))
+        ),
+        Hold::Restart => "until MediaCompact restarts".into(),
+        Hold::Resume => "until you resume".into(),
+    }
+}
+
+fn areas_arg(only: Option<&str>) -> Result<Vec<Area>, String> {
+    match only {
+        None => Ok(Area::ALL.to_vec()),
+        Some(name) => Area::parse(name)
+            .map(|a| vec![a])
+            .ok_or_else(|| format!("unknown area {name:?}: use clipboard, folders or batches")),
     }
 }
 
@@ -334,17 +471,39 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
             status: Some(app.status_json()),
             ..Resp::ok()
         },
-        Req::Pause => {
-            app.set_paused(true);
+        Req::Pause {
+            minutes,
+            until,
+            only,
+        } => {
+            let areas = match areas_arg(only.as_deref()) {
+                Ok(a) => a,
+                Err(e) => return Resp::err(e),
+            };
+            let hold = match (minutes, until.as_deref()) {
+                (Some(m), None) if (1..=1440).contains(&m) => {
+                    Hold::Until(Instant::now() + Duration::from_secs(u64::from(m) * 60))
+                }
+                (None, None | Some("restart")) => Hold::Restart,
+                (None, Some("resume")) => Hold::Resume,
+                _ => {
+                    return Resp::err("pause takes --minutes 1-1440, or --until restart or resume");
+                }
+            };
+            app.pause(&areas, hold);
             Resp {
-                message: Some("paused".into()),
+                message: Some(format!("paused {} {}", areas_text(&areas), hold_text(hold))),
                 ..Resp::ok()
             }
         }
-        Req::Resume => {
-            app.set_paused(false);
+        Req::Resume { only } => {
+            let areas = match areas_arg(only.as_deref()) {
+                Ok(a) => a,
+                Err(e) => return Resp::err(e),
+            };
+            app.resume(&areas);
             Resp {
-                message: Some("resumed".into()),
+                message: Some(format!("resumed {}", areas_text(&areas))),
                 ..Resp::ok()
             }
         }
@@ -358,7 +517,7 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
             output,
             dry_run,
         } => {
-            if app.queue.stats().paused {
+            if app.queue.is_paused(Area::Batches) {
                 return Resp::err("compression is paused; run `mediacompact resume`");
             }
             let r = app.engine.run_manual(
@@ -382,7 +541,7 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
             output,
             dry_run,
         } => {
-            if app.queue.stats().paused {
+            if app.queue.is_paused(Area::Batches) {
                 return Resp::err("compression is paused; run `mediacompact resume`");
             }
             let rule = FolderRule {
@@ -521,9 +680,11 @@ pub fn run_tray() -> i32 {
         balloon: Mutex::new(None),
         last_balloon: Mutex::new(None),
         dispatchers: AtomicUsize::new(0),
+        pause_gen: AtomicU64::new(0),
         config_was_invalid: invalid.is_some(),
     });
     let _ = APP.set(app.clone());
+    app.restore_pauses();
 
     let hook_app = app.clone();
     engine.set_hook(Arc::new(move |job, rep| on_job_done(&hook_app, job, rep)));

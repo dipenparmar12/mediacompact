@@ -4,6 +4,9 @@
 //! * When full, new paths are dropped and counted; the owning folder is flagged so a bounded
 //!   reconciliation scan can pick up what was missed once the queue drains.
 //! * Consumers block on a condition variable; there is no polling.
+//! * Pauses hold back one area of work (clipboard, watched folders, explicit batches) or all of
+//!   them, until a set time, until the app restarts, or until the user resumes. Held jobs stay
+//!   queued; a timed pause ends by itself the moment its time passes.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,6 +21,63 @@ pub enum Origin {
     Clipboard { seq: u32 },
     /// CLI, tray menu or IPC request.
     Manual,
+}
+
+/// An area of work that can be paused on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Area {
+    /// Pictures and files copied to the clipboard.
+    Clipboard,
+    /// Files found in watched folders, and their catch-up scans.
+    Folders,
+    /// Compress File, Compress Folder and the `compress` / `batch` commands.
+    Batches,
+}
+
+impl Area {
+    pub const ALL: [Area; 3] = [Area::Clipboard, Area::Folders, Area::Batches];
+
+    fn idx(self) -> usize {
+        self as usize
+    }
+
+    /// The area a queued job belongs to. Files copied to the clipboard come in as `Manual`.
+    pub fn of(origin: &Origin) -> Area {
+        match origin {
+            Origin::Folder(_) => Area::Folders,
+            Origin::Clipboard { .. } | Origin::Manual => Area::Clipboard,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Area> {
+        match s {
+            "clipboard" => Some(Area::Clipboard),
+            "folders" => Some(Area::Folders),
+            "batches" => Some(Area::Batches),
+            _ => None,
+        }
+    }
+
+    /// Plain-language name for menus and status lines.
+    pub fn label(self) -> &'static str {
+        match self {
+            Area::Clipboard => "clipboard",
+            Area::Folders => "watched folders",
+            Area::Batches => "Compress File and Folder",
+        }
+    }
+}
+
+/// How long a pause lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// Ends by itself at this time.
+    Until(Instant),
+    /// Ends when the app restarts (kept in memory only).
+    Restart,
+    /// Ends only when the user resumes; the app saves it so it survives a restart.
+    Resume,
 }
 
 #[derive(Debug, Clone)]
@@ -62,7 +122,8 @@ struct State {
     in_flight: HashSet<PathBuf>,
     /// Events that arrived for a path while it was being processed.
     redo: HashMap<PathBuf, Job>,
-    paused: bool,
+    /// Active pause per area, indexed by `Area::idx`.
+    holds: [Option<Hold>; 3],
     shutdown: bool,
     dropped: u64,
     coalesced: u64,
@@ -83,7 +144,39 @@ pub struct QueueStats {
     pub dropped: u64,
     pub coalesced: u64,
     pub peak: usize,
+    /// Every area is paused.
     pub paused: bool,
+    pub paused_clipboard: bool,
+    pub paused_folders: bool,
+    pub paused_batches: bool,
+    /// Seconds until the earliest timed pause ends, if one is running.
+    pub resumes_in_secs: Option<u64>,
+}
+
+impl State {
+    /// Drops timed pauses whose time has passed.
+    fn expire(&mut self, now: Instant) {
+        for h in &mut self.holds {
+            if matches!(h, Some(Hold::Until(t)) if *t <= now) {
+                *h = None;
+            }
+        }
+    }
+
+    fn held(&self, area: Area) -> bool {
+        self.holds[area.idx()].is_some()
+    }
+
+    /// The earliest time a timed pause ends.
+    fn next_expiry(&self) -> Option<Instant> {
+        self.holds
+            .iter()
+            .filter_map(|h| match h {
+                Some(Hold::Until(t)) => Some(*t),
+                _ => None,
+            })
+            .min()
+    }
 }
 
 impl Queue {
@@ -154,54 +247,111 @@ impl Queue {
     }
 
     /// Blocks until a job is due, the queue is idle with overflow to reconcile, or shutdown.
+    /// Jobs in a paused area stay queued and are skipped until that area resumes.
     pub fn pop(&self) -> Option<Work> {
         let mut s = self.lock();
         loop {
             if s.shutdown {
                 return None;
             }
-            if !s.paused {
-                let now = Instant::now();
-                let due = s
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, j)| j.not_before <= now)
-                    .min_by_key(|(_, j)| j.not_before)
-                    .map(|(i, _)| i);
-                if let Some(i) = due {
-                    let job = s.items.remove(i);
-                    s.in_flight.insert(job.path.clone());
-                    return Some(Work::Job(job));
-                }
-                if s.items.is_empty() && !s.overflow.is_empty() {
-                    let rules = s.overflow.drain().collect();
-                    return Some(Work::Reconcile(rules));
-                }
-                let wait = s
-                    .items
-                    .iter()
-                    .map(|j| j.not_before)
-                    .min()
-                    .map(|t| t.saturating_duration_since(now));
-                s = match wait {
-                    Some(d) => {
-                        self.cv
-                            .wait_timeout(s, d)
-                            .unwrap_or_else(|e| e.into_inner())
-                            .0
-                    }
-                    None => self.cv.wait(s).unwrap_or_else(|e| e.into_inner()),
-                };
-            } else {
-                s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            s.expire(now);
+            let due = s
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| j.not_before <= now && !s.held(Area::of(&j.origin)))
+                .min_by_key(|(_, j)| j.not_before)
+                .map(|(i, _)| i);
+            if let Some(i) = due {
+                let job = s.items.remove(i);
+                s.in_flight.insert(job.path.clone());
+                return Some(Work::Job(job));
             }
+            if s.items.is_empty() && !s.overflow.is_empty() && !s.held(Area::Folders) {
+                let rules = s.overflow.drain().collect();
+                return Some(Work::Reconcile(rules));
+            }
+            let wait = s
+                .items
+                .iter()
+                .filter(|j| !s.held(Area::of(&j.origin)))
+                .map(|j| j.not_before)
+                .chain(s.next_expiry())
+                .min()
+                .map(|t| t.saturating_duration_since(now));
+            s = match wait {
+                Some(d) => {
+                    self.cv
+                        .wait_timeout(s, d)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self.cv.wait(s).unwrap_or_else(|e| e.into_inner()),
+            };
         }
     }
 
+    /// Pauses or resumes every area. A pause set this way lasts until the app restarts.
     pub fn set_paused(&self, paused: bool) {
-        self.lock().paused = paused;
+        if paused {
+            self.pause(&Area::ALL, Hold::Restart);
+        } else {
+            self.resume(&Area::ALL);
+        }
+    }
+
+    /// Pauses the given areas, replacing any pause they already had.
+    pub fn pause(&self, areas: &[Area], hold: Hold) {
+        let mut s = self.lock();
+        for a in areas {
+            s.holds[a.idx()] = Some(hold);
+        }
         self.cv.notify_all();
+    }
+
+    /// Ends the pause of the given areas, timed or not.
+    pub fn resume(&self, areas: &[Area]) {
+        let mut s = self.lock();
+        for a in areas {
+            s.holds[a.idx()] = None;
+        }
+        self.cv.notify_all();
+    }
+
+    /// The current pause of an area, if any (a timed pause that has ended counts as none).
+    pub fn hold(&self, area: Area) -> Option<Hold> {
+        let mut s = self.lock();
+        s.expire(Instant::now());
+        s.holds[area.idx()]
+    }
+
+    pub fn is_paused(&self, area: Area) -> bool {
+        self.hold(area).is_some()
+    }
+
+    /// Blocks while an area is paused. Returns false if the queue shut down meanwhile.
+    pub fn wait_while_paused(&self, area: Area) -> bool {
+        let mut s = self.lock();
+        loop {
+            if s.shutdown {
+                return false;
+            }
+            let now = Instant::now();
+            s.expire(now);
+            if !s.held(area) {
+                return true;
+            }
+            s = match s.holds[area.idx()] {
+                Some(Hold::Until(t)) => {
+                    self.cv
+                        .wait_timeout(s, t.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                _ => self.cv.wait(s).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
     }
 
     pub fn shutdown(&self) {
@@ -210,14 +360,22 @@ impl Queue {
     }
 
     pub fn stats(&self) -> QueueStats {
-        let s = self.lock();
+        let mut s = self.lock();
+        let now = Instant::now();
+        s.expire(now);
         QueueStats {
             queued: s.items.len(),
             in_flight: s.in_flight.len(),
             dropped: s.dropped,
             coalesced: s.coalesced,
             peak: s.peak,
-            paused: s.paused,
+            paused: Area::ALL.iter().all(|a| s.held(*a)),
+            paused_clipboard: s.held(Area::Clipboard),
+            paused_folders: s.held(Area::Folders),
+            paused_batches: s.held(Area::Batches),
+            resumes_in_secs: s
+                .next_expiry()
+                .map(|t| t.saturating_duration_since(now).as_secs_f64().ceil() as u64),
         }
     }
 
