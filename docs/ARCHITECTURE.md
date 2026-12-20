@@ -81,14 +81,17 @@ decoder path and must produce the same fingerprint:
 
 | Output | Decoder used to verify | Extra checks (strict mode) |
 |---|---|---|
-| PNG | `image`/`png` crate | every ancillary chunk type of the source (iCCP, eXIf, text, ...) is present |
+| PNG | `image`/`png` crate | every ancillary chunk of the source (iCCP, eXIf, text, ...) is present with identical contents, in the same relative order |
 | WebP | `image-webp` crate (not libwebp, which wrote it) | libwebp `exact` mode keeps RGB under transparent pixels; the check would fail otherwise |
 | JPEG | `zune-jpeg` via `image` | identical DCT coefficients imply identical output; APPn/COM segments compared byte for byte, in order |
 
-Pixel-lossless mode compares after normalizing both sides to RGBA16. AI-optimized mode verifies that
-the output decodes to exactly the resized pixels. Candidates are tried in a bounded order (Eco: one
-format; Balanced and Maximum: PNG then WebP) and the smallest *verified* one that satisfies the
-savings thresholds wins.
+Pixel-lossless mode compares after normalizing both sides to RGBA16; the normalization is hashed in
+64 KiB steps, without building a full RGBA16 copy. AI-optimized mode verifies that the output decodes
+to exactly the resized pixels. Candidates are tried in a bounded order (Eco: one format; Balanced
+and Maximum: PNG then WebP) and the smallest *verified* one that satisfies the savings thresholds
+wins. Adaptive samples the image (colour count, colour entropy), then picks one format and one
+effort: WebP with Balanced for screenshots, WebP with Eco for photographs, and PNG with Eco for
+noise-like images. If WebP is not applicable, PNG is the fallback.
 
 **Reduced mode is not lossless and is verified differently.** The winning candidate is decoded by an
 independent decoder, must have identical dimensions, and must reach the quality floor
@@ -109,7 +112,7 @@ shared by source and check would not be caught. WebP is skipped when it could dr
 |---|---|
 | Idle CPU | Everything blocks: `GetMessageW`, `ReadDirectoryChangesW`, `ConnectNamedPipe`, `WaitForSingleObject`, condition variables. No timers. |
 | Idle memory | Small process, no thumbnails, codecs only touched in the worker, settings window created/destroyed on demand. |
-| Per-job memory | Header read first; estimate = 3 x decoded size + 2 x encoded size + 16 MB host allowance must fit the budget (reduced mode: 32 bytes per pixel instead of 3 x decoded size, otherwise the same), else *deferred*. The worker's Job Object limit is the budget + 48 MB. |
+| Per-job memory | Header read first; estimate = 3 x decoded size + 2 x encoded size + 16 MB host allowance must fit the budget (reduced mode: 40 bytes per pixel instead of 3 x decoded size, otherwise the same), else *deferred*. The worker's Job Object limit is the budget + 48 MB. |
 | Queue | Fixed bound, descriptors only. |
 | Disk | Temp file + verified publish; candidate headroom (2 x input) added to the 500 MB floor; permanent output budget; cache budget; bounded history/log. |
 | Priority | Worker at below-normal priority; optional hard CPU cap. |

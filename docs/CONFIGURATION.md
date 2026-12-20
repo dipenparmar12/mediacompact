@@ -16,13 +16,13 @@ Every key is optional. Omit a key to get its default. Defaults below are from `s
 |---|---|---|
 | `schema_version` | `1` | must be `1` |
 | `startup` | `false` | start with Windows (writes `HKCU\...\Run\MediaCompact`) |
-| `effort` | `"eco"` | `eco` \| `balanced` \| `maximum`. Eco tries one format; the others compare PNG and WebP |
+| `effort` | `"eco"` | `eco` \| `balanced` \| `adaptive` \| `maximum`. Eco tries one format; Balanced and Maximum compare PNG and WebP. Adaptive (`smart` is accepted too) samples the image, picks one format and uses Balanced for screenshots or Eco for photos and noise-like images |
 | `mode` | `"strict_lossless"` | `strict_lossless` \| `pixel_lossless` \| `reduced` (**lossy**, see `quality`) \| `ai_optimized` (**not lossless**) |
 | `format` | `"smallest_compatible"` | `smallest_compatible` \| `png` \| `webp` \| `original` |
 | `suffix` | `"_compressed"` | added to output names. AI mode always uses `_ai_optimized` |
 | `template` | `"{name}{suffix}.{ext}"` | tokens `{name} {suffix} {ext} {format} {saved_percent}` |
 | `notifications` | `false` | notifications; at most one every 15 seconds (`src/app/mod.rs`). A compressed clipboard picture shows a Windows toast with a preview of the result, both sizes and what was saved (`src/app/toast.rs`); other notices, and any toast that cannot be shown, use the tray balloon |
-| `quality.reduction_percent` | `10` | reduced mode: 1-90. The result must stay above `14 + 0.3 x (100 - n)` dB PSNR, else the lossless result is used. Outputs use `_reduced`. Needs about 32 bytes of memory per pixel: raise `resources.memory_mb` for 4K |
+| `quality.reduction_percent` | `10` | reduced mode: 1-90. The result must stay above `14 + 0.3 x (100 - n)` dB PSNR, else the lossless result is used. Outputs use `_reduced`. Needs about 40 bytes of memory per pixel: raise `resources.memory_mb` for 4K |
 | `ai.max_edge` | `1568` | AI mode: longer side is reduced to this many pixels, never enlarged |
 | `hotkeys.copy_latest` | `"ctrl+alt+shift+c"` | needs at least one modifier and one key; `""` disables it |
 
