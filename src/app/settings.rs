@@ -9,8 +9,8 @@
 use super::ui::{self, Builder, PRESETS, checked, ctl, num, preset_index, selected, text};
 use super::{App, rules, win};
 use crate::config::{
-    AuthStyle, ClipboardMode, Config, Effort, External, FolderRule, Format, Mode, Preset,
-    ResponseStyle, parse_hotkey, parse_service_url,
+    AuthStyle, ClipboardMode, ClipboardMultiple, Config, Effort, External, FolderRule, Format,
+    Mode, Preset, ResponseStyle, parse_hotkey, parse_service_url,
 };
 use crate::external;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -51,6 +51,8 @@ const ID_SAVE_ORIG: i32 = 113;
 const ID_NOTIFY: i32 = 114;
 const ID_CLIP_PASTE_FILE: i32 = 115;
 const ID_START_ON_DROP: i32 = 116;
+const ID_CLIP_MULTI: i32 = 117;
+const ID_CLIP_ASK_MAX: i32 = 118;
 const ID_CTX_ON: i32 = 230;
 const ID_CTX_COMPRESS: i32 = 231;
 const ID_CTX_OPTIONS: i32 = 232;
@@ -133,6 +135,14 @@ pub(super) const FORMATS: [(&str, Format); 4] = [
     ("PNG only", Format::Png),
     ("WebP only", Format::Webp),
     ("Keep the original file type", Format::Original),
+];
+const CLIP_MULTIPLE: [(&str, ClipboardMultiple); 3] = [
+    (
+        "Ask me before compressing them",
+        ClipboardMultiple::Ask,
+    ),
+    ("Do not compress them", ClipboardMultiple::Skip),
+    ("Compress them automatically", ClipboardMultiple::Compress),
 ];
 const CLIP_MODES: [(&str, ClipboardMode); 3] = [
     (
@@ -438,6 +448,29 @@ fn build(hwnd: HWND, app: &Arc<App>) {
             .position(|e| e.1 == cfg.clipboard.mode)
             .unwrap_or(0),
     );
+    b.y += 32;
+    b.label_at(L + 20, 180, "When 2 or more pictures are copied");
+    b.combo(
+        L + 200,
+        400,
+        ID_CLIP_MULTI,
+        &CLIP_MULTIPLE.map(|e| e.0),
+        CLIP_MULTIPLE
+            .iter()
+            .position(|e| e.1 == cfg.clipboard.multiple_images)
+            .unwrap_or(0),
+    );
+    b.y += 30;
+    b.label_at(L + 20, 170, "Ask about up to (pictures)");
+    b.edit(
+        L + 200,
+        70,
+        &n(cfg.clipboard.multiple_images_ask_max),
+        ID_CLIP_ASK_MAX,
+        true,
+        0,
+    );
+    b.label_at(L + 280, 320, "More pictures are kept as they are (2 to 20).");
     b.y += 32;
     b.check(
         L + 20,
@@ -898,6 +931,9 @@ fn read(hwnd: HWND, current: &Config) -> Result<Config, String> {
     }
     c.format = FORMATS[selected(hwnd, ID_FORMAT).min(FORMATS.len() - 1)].1;
     c.clipboard.mode = CLIP_MODES[selected(hwnd, ID_CLIP_MODE).min(CLIP_MODES.len() - 1)].1;
+    c.clipboard.multiple_images =
+        CLIP_MULTIPLE[selected(hwnd, ID_CLIP_MULTI).min(CLIP_MULTIPLE.len() - 1)].1;
+    c.clipboard.multiple_images_ask_max = num(hwnd, ID_CLIP_ASK_MAX, "Ask about up to")?;
     c.clipboard.enabled = checked(hwnd, ID_CLIP_ON);
     c.clipboard.paste_as_file = checked(hwnd, ID_CLIP_PASTE_FILE);
     c.clipboard.save_original = checked(hwnd, ID_SAVE_ORIG);

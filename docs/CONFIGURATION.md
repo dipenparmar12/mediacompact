@@ -38,6 +38,8 @@ CLI spellings are shorter: `--mode strict|pixel|reduced|ai`, `--reduction 1-90` 
 | `save_original` | `false` | keep the original of a copied picture in the cache for a while (Settings: *Keep the original of a copied picture for a while*) |
 | `cache_mb` | `50` | clipboard cache size cap |
 | `retention_hours` | `24` | clipboard cache age cap |
+| `multiple_images` | `"ask"` | what to do when 2 or more picture files are copied together: `ask` (show a Yes/No prompt), `skip` (leave them unchanged), `compress` (compress them automatically). One picture is always compressed automatically |
+| `multiple_images_ask_max` | `3` | with `multiple_images = "ask"`, ask only when at most this many pictures are copied (`2` to `20`). More pictures are left unchanged without a prompt, so moving many files in File Explorer does not interrupt you |
 
 ## `external` (optional online service)
 

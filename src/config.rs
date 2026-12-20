@@ -348,6 +348,17 @@ pub enum ClipboardMode {
     SmartCopy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMultiple {
+    /// Ask before compressing 2 or more copied picture files (up to `multiple_images_ask_max`).
+    Ask,
+    /// Leave 2 or more copied picture files unchanged.
+    Skip,
+    /// Compress every copied picture file without asking.
+    Compress,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Clipboard {
@@ -358,6 +369,11 @@ pub struct Clipboard {
     pub save_original: bool,
     pub cache_mb: u32,
     pub retention_hours: u32,
+    /// What to do when 2 or more picture files are copied together (for example, moving files
+    /// in File Explorer). One picture is still compressed automatically.
+    pub multiple_images: ClipboardMultiple,
+    /// Ask only when at most this many pictures are copied; larger sets are left unchanged.
+    pub multiple_images_ask_max: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,6 +761,8 @@ impl Default for Clipboard {
             save_original: false,
             cache_mb: 50,
             retention_hours: 24,
+            multiple_images: ClipboardMultiple::Ask,
+            multiple_images_ask_max: 3,
         }
     }
 }
@@ -963,6 +981,12 @@ impl Config {
             self.clipboard.retention_hours,
             0,
             24 * 365,
+        )?;
+        in_range(
+            "clipboard.multiple_images_ask_max",
+            self.clipboard.multiple_images_ask_max,
+            2,
+            20,
         )?;
         let s = &self.storage;
         in_range(
