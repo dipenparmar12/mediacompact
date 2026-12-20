@@ -14,6 +14,8 @@ pub enum Effort {
     Eco,
     Balanced,
     Maximum,
+    /// Picks the effort and one lossless format from a lightweight content analysis.
+    Adaptive,
 }
 
 impl Effort {
@@ -22,16 +24,19 @@ impl Effort {
             "eco" => Some(Self::Eco),
             "balanced" => Some(Self::Balanced),
             "maximum" => Some(Self::Maximum),
+            "adaptive" | "smart" => Some(Self::Adaptive),
             _ => None,
         }
     }
 
-    /// oxipng preset level (0-6). Eco stays cheap; Maximum is opt-in.
+    /// oxipng preset level (0-6). Eco stays cheap; Maximum is opt-in. Adaptive has no fixed
+    /// level; it resolves to Eco or Balanced per image before encoding.
     pub fn oxipng_level(self) -> u8 {
         match self {
             Self::Eco => 1,
             Self::Balanced => 3,
             Self::Maximum => 5,
+            Self::Adaptive => 3,
         }
     }
 
@@ -41,10 +46,12 @@ impl Effort {
             Self::Eco => 2,
             Self::Balanced => 4,
             Self::Maximum => 6,
+            Self::Adaptive => 4,
         }
     }
 
     /// Eco tries one candidate format; Balanced and Maximum may compare two, sequentially.
+    /// Adaptive starts with both so it can choose the best one for the image content.
     pub fn max_candidates(self) -> usize {
         match self {
             Self::Eco => 1,

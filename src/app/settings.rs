@@ -119,9 +119,10 @@ const TABS: [&str; 6] = [
     "Limits",
 ];
 
-pub(super) const EFFORTS: [(&str, Effort); 3] = [
+pub(super) const EFFORTS: [(&str, Effort); 4] = [
     ("Fast - lightest on your PC (recommended)", Effort::Eco),
     ("Better - smaller files, a bit slower", Effort::Balanced),
+    ("Smart - picks a fitting speed for each picture", Effort::Adaptive),
     ("Best - smallest files, slowest", Effort::Maximum),
 ];
 pub(super) const FORMATS: [(&str, Format); 4] = [

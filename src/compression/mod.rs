@@ -4,6 +4,7 @@
 //! `compress` never touches the filesystem: it takes the source bytes and returns a verified
 //! candidate, or the reason no output should be produced.
 
+pub mod analysis;
 pub mod jpeg;
 pub mod png;
 pub mod quant;
@@ -11,7 +12,7 @@ pub mod reduced;
 pub mod verifier;
 pub mod webp;
 
-use crate::config::{Config, Format, Mode};
+use crate::config::{Config, Effort, Format, Mode};
 use image::{ColorType, DynamicImage, ImageEncoder, ImageFormat};
 use std::time::Duration;
 
@@ -151,7 +152,7 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
     }
     let kind =
         sniff(input).ok_or_else(|| Reject::Skipped("not a PNG, BMP, JPEG or WebP file".into()))?;
-    let formats = plan(kind, cfg)?;
+    let mut formats = plan(kind, cfg)?;
     let strict = cfg.mode == Mode::StrictLossless;
 
     let mut src_chunks = None;
@@ -237,6 +238,23 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
     let source = verifier::fingerprint(&img, cfg.mode);
     let timeout = Duration::from_secs(u64::from(cfg.resources.timeout_seconds));
 
+    // Adaptive picks one content-appropriate effort and format instead of trying every option.
+    let mut effort = cfg.effort;
+    let adaptive = cfg.effort == Effort::Adaptive;
+    if adaptive {
+        let a = analysis::analyze(&img);
+        effort = a.effort();
+        if formats.len() > 1 {
+            if a.prefer_webp() && formats.contains(&OutFormat::Webp) {
+                // Try WebP first; keep PNG as a fallback in case WebP is not applicable.
+                formats = vec![OutFormat::Webp, OutFormat::Png];
+            } else {
+                // Skip the expensive WebP attempt; optimize PNG only.
+                formats = vec![OutFormat::Png];
+            }
+        }
+    }
+
     // First pass, while the decoded image is alive: produce bytes that need pixels.
     // `png_in` is a PNG to hand to the optimizer; `webp_out` a finished WebP candidate.
     let mut png_in: Option<std::borrow::Cow<[u8]>> = None;
@@ -248,7 +266,7 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
         });
     }
     if formats.contains(&OutFormat::Webp) {
-        webp_out = Some(webp_candidate(&img, &src_chunks, strict, cfg));
+        webp_out = Some(webp_candidate(&img, &src_chunks, strict, cfg, effort));
     }
     drop(img);
 
@@ -258,13 +276,13 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
         let produced = match fmt {
             OutFormat::Png => {
                 let png_in = png_in.as_deref().unwrap_or_default();
-                png::optimize(png_in, cfg.effort, cfg.mode, timeout).map_err(Reject::Failed)
+                png::optimize(png_in, effort, cfg.mode, timeout).map_err(Reject::Failed)
             }
             OutFormat::Webp => webp_out
                 .take()
                 .unwrap_or(Err("no WebP candidate".into()))
                 .map_err(Reject::Skipped),
-            OutFormat::Jpeg => jpeg::optimize(input, cfg.effort).map_err(Reject::Failed),
+            OutFormat::Jpeg => jpeg::optimize(input, effort).map_err(Reject::Failed),
         };
         let data = match produced {
             Ok(d) => d,
@@ -279,7 +297,13 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
         }
         let verified = verify(&data, fmt, &source, &src_chunks, input, cfg);
         match verified {
-            Ok(()) => best = Some((data, fmt)),
+            Ok(()) => {
+                best = Some((data, fmt));
+                // Adaptive stops at the first valid candidate instead of paying for a second pass.
+                if adaptive {
+                    break;
+                }
+            }
             Err(r) => last_err = Some(r),
         }
     }
@@ -380,6 +404,7 @@ fn webp_candidate(
     src_chunks: &Option<Vec<[u8; 4]>>,
     strict: bool,
     cfg: &Config,
+    effort: Effort,
 ) -> Result<Vec<u8>, String> {
     if !matches!(img.color(), ColorType::Rgb8 | ColorType::Rgba8) {
         return Err("WebP stores only 8-bit RGB or RGBA".into());
@@ -391,7 +416,8 @@ fn webp_candidate(
     {
         return Err("PNG metadata cannot be preserved in WebP".into());
     }
-    webp::encode_lossless(img, cfg.effort)
+    let _ = cfg;
+    webp::encode_lossless(img, effort)
 }
 
 /// Decodes the candidate independently and requires identical pixels (and, in strict mode,
@@ -414,9 +440,10 @@ fn verify(
         return Ok(());
     }
     match (fmt, src_chunks) {
-        (OutFormat::Png, Some(src)) => {
-            let out = png::chunk_types(data).map_err(Reject::Failed)?;
-            png::check_ancillary_preserved(src, &out).map_err(Reject::Failed)
+        (OutFormat::Png, Some(_)) => {
+            let src = png::ancillary_chunks(input).map_err(Reject::Failed)?;
+            let out = png::ancillary_chunks(data).map_err(Reject::Failed)?;
+            png::check_ancillary_preserved(&src, &out).map_err(Reject::Failed)
         }
         (OutFormat::Jpeg, _) => {
             let a = jpeg::metadata_segments(input).map_err(Reject::Failed)?;

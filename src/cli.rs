@@ -115,7 +115,7 @@ struct JobArgs {
     #[arg(long)]
     output: Option<PathBuf>,
     /// Compression effort
-    #[arg(long, value_parser = ["eco", "balanced", "maximum"])]
+    #[arg(long, value_parser = ["eco", "balanced", "maximum", "adaptive"])]
     effort: Option<String>,
     /// Compress and verify, but write nothing
     #[arg(long)]

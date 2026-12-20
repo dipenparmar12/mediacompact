@@ -26,7 +26,7 @@ struct Cand {
 fn rounds(effort: Effort) -> usize {
     match effort {
         Effort::Eco => 4,
-        Effort::Balanced => 6,
+        Effort::Balanced | Effort::Adaptive => 6,
         Effort::Maximum => 8,
     }
 }
