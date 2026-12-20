@@ -211,3 +211,56 @@ fn context_quick_rule_uses_the_profile_and_keeps_originals() {
         }
     );
 }
+
+#[test]
+fn pixel_fingerprint_matches_full_rgba16_hash_for_all_integer_layouts() {
+    use image::{DynamicImage, ImageBuffer, Luma, LumaA, Rgb, Rgba};
+    use mediacompact::compression::verifier;
+    let (w, h) = (13u32, 9u32);
+    let g = |x: u32, y: u32, m: u32| ((x * 17 + y * 5 + 3) % m) as u8;
+    let g16 = |x: u32, y: u32, m: u32| ((x * 5003 + y * 3001 + 7) % m) as u16;
+    let images = [
+        DynamicImage::ImageLuma8(ImageBuffer::from_fn(w, h, |x, y| Luma([g(x, y, 256)]))),
+        DynamicImage::ImageLumaA8(ImageBuffer::from_fn(w, h, |x, y| {
+            LumaA([g(x, y, 256), g(x + 2, y, 256)])
+        })),
+        DynamicImage::ImageRgb8(ImageBuffer::from_fn(w, h, |x, y| {
+            Rgb([g(x, y, 256), g(x + 4, y, 256), g(x, y + 6, 256)])
+        })),
+        DynamicImage::ImageRgba8(ImageBuffer::from_fn(w, h, |x, y| {
+            Rgba([
+                g(x, y, 256),
+                g(x + 4, y, 256),
+                g(x, y + 6, 256),
+                g(x + 7, y, 256),
+            ])
+        })),
+        DynamicImage::ImageLuma16(ImageBuffer::from_fn(w, h, |x, y| {
+            Luma([g16(x, y, 65536)])
+        })),
+        DynamicImage::ImageLumaA16(ImageBuffer::from_fn(w, h, |x, y| {
+            LumaA([g16(x, y, 65536), g16(x + 2, y, 65536)])
+        })),
+        DynamicImage::ImageRgb16(ImageBuffer::from_fn(w, h, |x, y| {
+            Rgb([
+                g16(x, y, 65536),
+                g16(x + 4, y, 65536),
+                g16(x, y + 6, 65536),
+            ])
+        })),
+        DynamicImage::ImageRgba16(ImageBuffer::from_fn(w, h, |x, y| {
+            Rgba([
+                g16(x, y, 65536),
+                g16(x + 4, y, 65536),
+                g16(x, y + 6, 65536),
+                g16(x + 7, y, 65536),
+            ])
+        })),
+    ];
+    for img in &images {
+        let expected = DynamicImage::ImageRgba16(img.to_rgba16());
+        let want = blake3::hash(expected.as_bytes());
+        let got = verifier::fingerprint(img, mediacompact::config::Mode::PixelLossless);
+        assert_eq!(got.pixels, *want.as_bytes(), "{:?}", img.color());
+    }
+}

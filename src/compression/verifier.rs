@@ -53,13 +53,14 @@ pub fn decode_checked(
     }
     // Peak: decoded source + optimizer working copy + decoded candidate, plus encoded buffers.
     // Reduced mode holds an RGBA copy, palette indices, a candidate decode and the optimizer's
-    // working set: measured at up to about 40 bytes per pixel, 32 used.
+    // working set: measured at up to about 40 bytes per pixel.
+    const REDUCED_BYTES_PER_PIXEL: u64 = 40;
     let raw = match cfg.mode {
         Mode::StrictLossless | Mode::AiOptimized | Mode::Reduced => decoder.total_bytes(),
         Mode::PixelLossless => decoder.total_bytes().max(pixels.saturating_mul(8)),
     };
     let body = if cfg.mode == Mode::Reduced {
-        pixels.saturating_mul(32)
+        pixels.saturating_mul(REDUCED_BYTES_PER_PIXEL)
     } else {
         raw.saturating_mul(3)
     };
@@ -77,21 +78,127 @@ pub fn decode_checked(
         .map_err(|e| Reject::Failed(format!("cannot decode image: {e}")))
 }
 
+/// Pixels converted per hashing step: 8192 * 8 bytes = 64 KiB of reusable buffer.
+const HASH_PIXELS: usize = 8192;
+
+/// Streams the same RGBA16 byte sequence as `to_rgba16().as_bytes()` through BLAKE3, using a
+/// small reusable buffer instead of allocating a full RGBA16 copy (about 63 MB for a 4K image).
+fn hash_rgba16(img: &DynamicImage) -> [u8; 32] {
+    use image::ColorType;
+    let raw = img.as_bytes();
+    let color = img.color();
+    if matches!(color, ColorType::Rgba16) {
+        // Already stored as native-endian RGBA16: hash it in place, with no copy at all.
+        return *blake3::hash(raw).as_bytes();
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(HASH_PIXELS * 8);
+    let max = if matches!(
+        color,
+        ColorType::L8
+            | ColorType::La8
+            | ColorType::Rgb8
+            | ColorType::Rgba8
+            | ColorType::L16
+            | ColorType::La16
+            | ColorType::Rgb16
+            | ColorType::Rgba16
+    ) {
+        Some(HASH_PIXELS)
+    } else {
+        None
+    };
+    let Some(max) = max else {
+        // Floating-point and unknown layouts are rare; keep the exact old path for them.
+        let rgba = DynamicImage::ImageRgba16(img.to_rgba16());
+        return *blake3::hash(rgba.as_bytes()).as_bytes();
+    };
+    let channels = usize::from(color.channel_count());
+    let step = channels * if color.bytes_per_pixel() as usize == channels { 1 } else { 2 };
+    let mut pixels = raw.chunks_exact(step);
+    loop {
+        buf.clear();
+        let mut n = 0;
+        for p in pixels.by_ref().take(max) {
+            let put = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_ne_bytes());
+            let byte = |i: usize| u16::from(p[i]) * 257;
+            let word = |i: usize| u16::from_ne_bytes([p[i], p[i + 1]]);
+            match color {
+                ColorType::L8 => {
+                    let l = byte(0);
+                    put(&mut buf, l);
+                    put(&mut buf, l);
+                    put(&mut buf, l);
+                    put(&mut buf, u16::MAX);
+                }
+                ColorType::La8 => {
+                    let l = byte(0);
+                    put(&mut buf, l);
+                    put(&mut buf, l);
+                    put(&mut buf, l);
+                    put(&mut buf, byte(1));
+                }
+                ColorType::Rgb8 => {
+                    put(&mut buf, byte(0));
+                    put(&mut buf, byte(1));
+                    put(&mut buf, byte(2));
+                    put(&mut buf, u16::MAX);
+                }
+                ColorType::Rgba8 => {
+                    put(&mut buf, byte(0));
+                    put(&mut buf, byte(1));
+                    put(&mut buf, byte(2));
+                    put(&mut buf, byte(3));
+                }
+                ColorType::L16 => {
+                    let l = word(0);
+                    put(&mut buf, l);
+                    put(&mut buf, l);
+                    put(&mut buf, l);
+                    put(&mut buf, u16::MAX);
+                }
+                ColorType::La16 => {
+                    let l = word(0);
+                    put(&mut buf, l);
+                    put(&mut buf, l);
+                    put(&mut buf, l);
+                    put(&mut buf, word(2));
+                }
+                ColorType::Rgb16 => {
+                    put(&mut buf, word(0));
+                    put(&mut buf, word(2));
+                    put(&mut buf, word(4));
+                    put(&mut buf, u16::MAX);
+                }
+                _ => {
+                    put(&mut buf, word(0));
+                    put(&mut buf, word(2));
+                    put(&mut buf, word(4));
+                    put(&mut buf, word(6));
+                }
+            }
+            n += 1;
+        }
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 pub fn fingerprint(img: &DynamicImage, mode: Mode) -> Fingerprint {
     let (color, pixels) = match mode {
         Mode::StrictLossless | Mode::AiOptimized | Mode::Reduced => {
-            (Some(img.color()), blake3::hash(img.as_bytes()))
+            (Some(img.color()), *blake3::hash(img.as_bytes()).as_bytes())
         }
-        Mode::PixelLossless => {
-            let rgba = DynamicImage::ImageRgba16(img.to_rgba16());
-            (None, blake3::hash(rgba.as_bytes()))
-        }
+        Mode::PixelLossless => (None, hash_rgba16(img)),
     };
     Fingerprint {
         width: img.width(),
         height: img.height(),
         color,
-        pixels: *pixels.as_bytes(),
+        pixels,
     }
 }
 
