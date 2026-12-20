@@ -167,6 +167,7 @@ impl Engine {
     /// A file was queued again: an old stop request for it no longer applies.
     pub fn forget_stop(&self, path: &Path) {
         lock(&self.stops).remove(path);
+        self.registry.forget(path);
     }
 
     fn take_stop(&self, path: &Path) -> bool {
@@ -174,6 +175,7 @@ impl Engine {
     }
 
     fn stopped(&self, job: &Job) -> Outcome {
+        self.registry.forget(&job.path);
         self.finish(
             job,
             Report::with(&job.path, "cancelled", "stopped by you"),

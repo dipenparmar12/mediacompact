@@ -23,7 +23,9 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectCpuRateControlInformation,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
 
 pub const WORKER_ARG: &str = "__worker";
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
@@ -117,10 +119,14 @@ pub fn worker_main() -> u8 {
 }
 
 struct Live {
-    job: isize,
     pid: u32,
     dir: PathBuf,
     path: PathBuf,
+}
+
+/// Windows paths differ only by case: "C:\\Temp\\A.png" and "c:\\temp\\a.png" are one file.
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 /// Tracks running workers so they can be cancelled (one file from the progress view, or all of
@@ -130,6 +136,8 @@ pub struct Registry {
     live: Mutex<Vec<Live>>,
     /// Workers stopped on purpose: their run reports "cancelled" instead of an error.
     cancelled: Mutex<Vec<u32>>,
+    /// Stop requests that arrived before the worker registered (a small race at start-up).
+    pending: Mutex<Vec<PathBuf>>,
 }
 
 impl Registry {
@@ -137,16 +145,26 @@ impl Registry {
     pub fn cancel_all(&self) {
         let live = std::mem::take(&mut *self.live.lock().unwrap_or_else(|e| e.into_inner()));
         self.stop(live);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Terminates the worker compressing `path`, if any. Returns whether one was running.
+    /// When no worker is registered yet, the stop is remembered for the next start of `path`.
     pub fn cancel(&self, path: &std::path::Path) -> bool {
         let stopped: Vec<Live> = {
             let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
             let (hit, keep) = std::mem::take(&mut *live)
                 .into_iter()
-                .partition(|l| l.path == path);
+                .partition(|l| same_path(&l.path, path));
             *live = keep;
+            if hit.is_empty() {
+                // Hold the live lock while recording this, so a worker that registers at the
+                // same moment always sees either the entry or the pending stop.
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if !pending.iter().any(|p| same_path(p, path)) {
+                    pending.push(path.to_path_buf());
+                }
+            }
             hit
         };
         let any = !stopped.is_empty();
@@ -154,12 +172,46 @@ impl Registry {
         any
     }
 
+    /// A file is queued again: a stop requested for an earlier run no longer applies.
+    pub fn forget(&self, path: &std::path::Path) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|p| !same_path(p, path));
+    }
+
+    fn take_pending(&self, path: &std::path::Path) -> bool {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let before = pending.len();
+        pending.retain(|p| !same_path(p, path));
+        pending.len() != before
+    }
+
+    /// Adds a worker and checks for a stop that arrived between the start-up check and now.
+    fn add_and_take_pending(&self, l: Live) -> bool {
+        let path = l.path.clone();
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.push(l);
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let before = pending.len();
+        pending.retain(|p| !same_path(p, &path));
+        pending.len() != before
+    }
+
     fn stop(&self, live: Vec<Live>) {
         let mut cancelled = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
         for l in live {
             cancelled.push(l.pid);
-            // SAFETY: the handle stays valid until `run` closes it; terminating twice is harmless.
-            unsafe { TerminateJobObject(l.job as HANDLE, 1) };
+            // Terminate the worker process directly. This works even if assigning it to the
+            // Job Object failed, so Stop cannot depend on the job handle alone.
+            // SAFETY: OpenProcess returns a fresh handle or null; the handle is closed below.
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, l.pid);
+                if !h.is_null() {
+                    TerminateProcess(h, 1);
+                    CloseHandle(h);
+                }
+            }
             output::remove_orphan_temps(&l.dir, l.pid);
         }
     }
@@ -169,10 +221,6 @@ impl Registry {
         let before = c.len();
         c.retain(|p| *p != pid);
         c.len() != before
-    }
-
-    fn add(&self, l: Live) {
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).push(l);
     }
 
     fn remove(&self, pid: u32) {
@@ -220,6 +268,10 @@ fn make_job(cfg: &Config) -> Option<HANDLE> {
 /// Runs one job in an isolated worker. Always returns a report; failures become `error` reports.
 pub fn run(req: &Request, registry: &Registry) -> Report {
     let fail = |msg: String| Report::with(&req.path, "error", msg);
+    // A stop asked for before this run started ends it without launching a worker.
+    if registry.take_pending(&req.path) {
+        return Report::with(&req.path, "cancelled", "stopped by you");
+    }
     let Some(exe) = worker_exe() else {
         return fail("cannot locate own executable".into());
     };
@@ -250,12 +302,20 @@ pub fn run(req: &Request, registry: &Registry) -> Report {
         .clone()
         .or_else(|| req.path.parent().map(Path::to_path_buf))
         .unwrap_or_default();
-    registry.add(Live {
-        job: job as isize,
+    if registry.add_and_take_pending(Live {
         pid,
         dir: work_dir.clone(),
         path: req.path.clone(),
-    });
+    }) {
+        // A stop arrived during start-up: end the just-started worker and report cancelled.
+        let _ = child.kill();
+        let _ = child.wait();
+        registry.remove(pid);
+        // SAFETY: job is valid; closing it also kills anything left in the job.
+        unsafe { CloseHandle(job) };
+        output::remove_orphan_temps(&work_dir, pid);
+        return Report::with(&req.path, "cancelled", "stopped by you");
+    }
 
     if let Some(mut stdin) = child.stdin.take() {
         let body = serde_json::to_vec(req).unwrap_or_default();
@@ -277,6 +337,8 @@ pub fn run(req: &Request, registry: &Registry) -> Report {
     if timed_out {
         // SAFETY: job handle is valid; this kills the worker and any children.
         unsafe { TerminateJobObject(job, 1) };
+        // Also terminate the process directly in case assigning it to the job failed.
+        let _ = child.kill();
     }
     let status = child.wait();
     let reply = reader.join().unwrap_or_default();
