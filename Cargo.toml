@@ -26,3 +26,22 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+# Keep the main program size-optimized, but optimize the hot image/codec crates for speed.
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.oxipng]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.libdeflater]
+opt-level = 3
+
+[profile.release.package.webp]
+opt-level = 3
