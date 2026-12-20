@@ -30,14 +30,14 @@ use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawTextW, FillRect, FrameRect, GetSysColor, GetSysColorBrush, InvalidateRect, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    DrawTextW, FillRect, FrameRect, GetSysColor, GetSysColorBrush, InvalidateRect, ScreenToClient,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
     ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCOLUMNW, NMBCDROPDOWN,
-    NMHDR, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, OpenThemeData,
+    LVHITTESTINFO, NMHDR, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, OpenThemeData,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus};
@@ -1705,6 +1705,31 @@ fn notify(hwnd: HWND, lp: LPARAM) -> LRESULT {
             let mut pt = POINT { x: 0, y: 0 };
             // SAFETY: plain query.
             unsafe { GetCursorPos(&mut pt) };
+            // Right-click selects the row under the pointer, like Explorer does.
+            let mut local = pt;
+            // SAFETY: converting the cursor point into the list's client area.
+            unsafe { ScreenToClient(list, &mut local) };
+            let mut hit = LVHITTESTINFO {
+                pt: local,
+                ..Default::default()
+            };
+            // SAFETY: list-view hit test reads the struct during the call.
+            let row = unsafe { SendMessageW(list, 0x1012, 0, (&raw mut hit) as isize) };
+            if row >= 0 {
+                // SAFETY: list-view state query on our own control.
+                let selected = unsafe {
+                    SendMessageW(list, 0x102C, row as usize, (LVIS_SELECTED | LVIS_FOCUSED) as isize)
+                } as u32;
+                if selected & LVIS_SELECTED == 0 {
+                    set_state(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                    set_state(
+                        list,
+                        row as isize,
+                        LVIS_SELECTED | LVIS_FOCUSED,
+                        LVIS_SELECTED | LVIS_FOCUSED,
+                    );
+                }
+            }
             context_menu(hwnd, pt);
         }
         LVN_KEYDOWN => {

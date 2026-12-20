@@ -143,6 +143,11 @@ fn context_menu_plan_registers_and_cleans_up_expected_entries() {
         "SubCommands",
         ""
     ));
+    // A cascading menu parent must not set its default value.
+    assert!(!ops.iter().any(|op| matches!(op,
+        RegOp::SetString { path, name, .. }
+            if path == r"Software\Classes\SystemFileAssociations\.png\shell\MediaCompact"
+                && name.is_empty())));
     assert!(has(
         r"Software\Classes\SystemFileAssociations\.png\shell\MediaCompact\shell\Compress\command",
         "",

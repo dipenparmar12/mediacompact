@@ -59,6 +59,8 @@ struct BatchRun {
     reports: Vec<Report>,
     /// Show the summary box at the end (when the progress window is not open).
     show_result: bool,
+    /// True while `start_batch_with` is still adding files to the queue.
+    open: bool,
 }
 
 /// What the tray icon shows.
@@ -95,6 +97,10 @@ pub struct App {
     /// Compress Files and Folders batches still running: results so far and items left.
     batches: Mutex<std::collections::HashMap<u64, BatchRun>>,
     next_batch: AtomicU64,
+    /// Serialises adding batch files with Stop all, so a batch being added cannot slip past it.
+    batch_lock: Mutex<()>,
+    /// Bumped by Stop all; a batch started before it stops adding files.
+    batch_epoch: AtomicU64,
     /// A config file that failed validation at start: saving settings must back it up first.
     pub config_was_invalid: bool,
     /// Paths from a context-menu "Compress with Options..." request, waiting for the UI thread.
@@ -387,26 +393,60 @@ impl App {
         show_result: bool,
     ) -> usize {
         let id = self.next_batch.fetch_add(1, Ordering::Relaxed) + 1;
+        if items.is_empty() {
+            return 0;
+        }
+        let epoch = self.batch_epoch.load(Ordering::Relaxed);
+        self.batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                BatchRun {
+                    left: 0,
+                    reports: Vec::new(),
+                    show_result,
+                    open: true,
+                },
+            );
         let mut accepted = 0;
         for (p, rule) in items {
+            // Adding one file and Stop all never overlap, so Stop all either removes this job
+            // from the queue or the next pass sees the new epoch and stops adding.
+            let adding = self.batch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.batch_epoch.load(Ordering::Relaxed) != epoch {
+                break;
+            }
+            {
+                let mut batches = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(run) = batches.get_mut(&id) else {
+                    break;
+                };
+                // Count the item before pushing: a fast worker may finish it immediately.
+                run.left += 1;
+            }
             let mut job = Job::new(p, Origin::Batch { id }, Duration::ZERO);
             job.rule = rule;
             if self.queue.push(job) == Push::Queued {
                 accepted += 1;
+            } else {
+                let mut batches = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(run) = batches.get_mut(&id) {
+                    run.left = run.left.saturating_sub(1);
+                }
             }
+            drop(adding);
         }
-        if accepted > 0 {
-            self.batches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    id,
-                    BatchRun {
-                        left: accepted,
-                        reports: Vec::new(),
-                        show_result,
-                    },
-                );
+        {
+            let mut batches = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(run) = batches.get_mut(&id) {
+                run.open = false;
+            }
+            let finished = batches.get(&id).is_some_and(|r| r.left == 0);
+            drop(batches);
+            if finished {
+                self.batch_item_done(id, None);
+            }
         }
         self.post(WM_STATE);
         accepted
@@ -424,7 +464,7 @@ impl App {
             if let Some(r) = report {
                 run.reports.push(r.clone());
             }
-            if run.left > 0 {
+            if run.left > 0 || run.open {
                 return;
             }
             batches.remove(&id)
@@ -479,16 +519,23 @@ impl App {
 
     /// Stops everything: removes all waiting items and stops the running ones. Watching goes on.
     pub fn stop_all(&self) {
-        let jobs = self.queue.clear_waiting();
-        self.removed_jobs(&jobs);
-        let running: Vec<PathBuf> = self
-            .progress
-            .snapshot()
-            .items
-            .into_iter()
-            .filter(|i| i.is_running())
-            .map(|i| i.path)
-            .collect();
+        let (jobs, running): (Vec<Job>, Vec<PathBuf>) = {
+            // Stop batches that are still adding files: bumping the epoch makes their loop
+            // quit, and holding the lock keeps one file from slipping in after the clear.
+            let _adding = self.batch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.batch_epoch.fetch_add(1, Ordering::Relaxed);
+            let jobs = self.queue.clear_waiting();
+            self.removed_jobs(&jobs);
+            let running = self
+                .progress
+                .snapshot()
+                .items
+                .into_iter()
+                .filter(|i| i.is_running())
+                .map(|i| i.path)
+                .collect();
+            (jobs, running)
+        };
         self.stop_running(&running);
         log::info(&format!(
             "stopped by the user: {} waiting removed, {} running stopped",
@@ -975,6 +1022,8 @@ pub fn run_tray() -> i32 {
         progress: Arc::new(Tracker::new()),
         batches: Mutex::new(std::collections::HashMap::new()),
         next_batch: AtomicU64::new(0),
+        batch_lock: Mutex::new(()),
+        batch_epoch: AtomicU64::new(0),
         config_was_invalid: invalid.is_some(),
         pending_context: Mutex::new(None),
     });

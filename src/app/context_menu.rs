@@ -75,11 +75,7 @@ pub fn plan(cfg: &Config, exe: &Path) -> Vec<RegOp> {
         let placeholder = if background { "%V" } else { "%1" };
         if ctx.as_submenu {
             let parent = format!(r"{root}\MediaCompact");
-            ops.push(RegOp::SetString {
-                path: parent.clone(),
-                name: String::new(),
-                value: "MediaCompact".into(),
-            });
+            // The parent's default value must stay unset for a cascading submenu.
             ops.push(RegOp::SetString {
                 path: parent.clone(),
                 name: "MUIVerb".into(),
@@ -375,7 +371,7 @@ pub fn launch(args: &[String]) -> i32 {
     if !matches!(action, "compress" | "options" | "folder") {
         return 2;
     }
-    let mut recursive = action == "folder";
+    let mut recursive = false;
     let mut paths = Vec::new();
     for a in &args[1..] {
         if a == "--recursive" {
