@@ -647,11 +647,69 @@ impl FolderRule {
     }
 }
 
+/// Windows Explorer context menu integration. Everything is per-user (HKCU) and removed when
+/// turned off or uninstalled.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextMenu {
+    /// Show any MediaCompact entries in the Windows right-click menu.
+    pub enabled: bool,
+    /// "Compress with MediaCompact": quick compression with the profile below.
+    pub compress: bool,
+    /// "Compress with Options...": asks for mode, quality, format and destination.
+    pub compress_options: bool,
+    /// "Compress Folder": processes all pictures in the selected folder.
+    pub compress_folder: bool,
+    /// Show the entries for picture files.
+    pub files: bool,
+    /// Show the entries for folders.
+    pub folders: bool,
+    /// Group the entries in one MediaCompact submenu instead of separate entries.
+    pub as_submenu: bool,
+    /// File extensions that show the file entries (png, bmp, jpg, jpeg, webp).
+    pub file_types: Vec<String>,
+    /// Compress Folder also processes sub-folders.
+    pub recursive_folders: bool,
+    /// Default profile used by the quick "Compress with MediaCompact" action.
+    pub profile_mode: Mode,
+    pub profile_reduction_percent: u32,
+    pub profile_format: Format,
+    pub profile_effort: Effort,
+    /// Empty: write the smaller copies beside each original.
+    pub profile_output: String,
+}
+
+impl Default for ContextMenu {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            compress: true,
+            compress_options: true,
+            compress_folder: true,
+            files: true,
+            folders: true,
+            as_submenu: true,
+            file_types: ["png", "bmp", "jpg", "jpeg", "webp"]
+                .map(String::from)
+                .into(),
+            recursive_folders: false,
+            profile_mode: Mode::StrictLossless,
+            profile_reduction_percent: 10,
+            profile_format: Format::SmallestCompatible,
+            profile_effort: Effort::Eco,
+            profile_output: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub schema_version: u32,
     pub startup: bool,
+    /// Start compressing files dropped on the progress window right away. When off, dropped
+    /// files wait in the list until the user presses Start.
+    pub start_on_drop: bool,
     pub effort: Effort,
     pub mode: Mode,
     pub format: Format,
@@ -668,6 +726,7 @@ pub struct Config {
     pub storage: Storage,
     pub hotkeys: Hotkeys,
     pub notifications: bool,
+    pub context_menu: ContextMenu,
 }
 
 impl Default for Clipboard {
@@ -754,6 +813,8 @@ impl Default for Config {
             storage: Storage::default(),
             hotkeys: Hotkeys::default(),
             notifications: false,
+            start_on_drop: true,
+            context_menu: ContextMenu::default(),
         }
     }
 }
@@ -872,6 +933,22 @@ impl Config {
             1,
             90,
         )?;
+        in_range(
+            "context_menu.profile_reduction_percent",
+            self.context_menu.profile_reduction_percent,
+            1,
+            90,
+        )?;
+        for t in &self.context_menu.file_types {
+            let ok = ["png", "bmp", "jpg", "jpeg", "webp"]
+                .iter()
+                .any(|s| t.eq_ignore_ascii_case(s));
+            if !ok {
+                return Err(format!(
+                    "context_menu.file_types: unsupported picture type {t:?}"
+                ));
+            }
+        }
         self.external.validate()?;
         in_range("clipboard.cache_mb", self.clipboard.cache_mb, 0, 10_000)?;
         in_range(

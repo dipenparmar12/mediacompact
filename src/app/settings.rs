@@ -50,6 +50,24 @@ const ID_CLIP_ON: i32 = 112;
 const ID_SAVE_ORIG: i32 = 113;
 const ID_NOTIFY: i32 = 114;
 const ID_CLIP_PASTE_FILE: i32 = 115;
+const ID_START_ON_DROP: i32 = 116;
+const ID_CTX_ON: i32 = 230;
+const ID_CTX_COMPRESS: i32 = 231;
+const ID_CTX_OPTIONS: i32 = 232;
+const ID_CTX_FOLDER: i32 = 233;
+const ID_CTX_RECURSIVE: i32 = 234;
+const ID_CTX_FILES: i32 = 235;
+const ID_CTX_FOLDERS: i32 = 236;
+const ID_CTX_SUBMENU: i32 = 237;
+const ID_CTX_PNG: i32 = 238;
+const ID_CTX_JPEG: i32 = 239;
+const ID_CTX_BMP: i32 = 240;
+const ID_CTX_WEBP: i32 = 241;
+const ID_CTX_QUALITY: i32 = 242;
+const ID_CTX_FORMAT: i32 = 243;
+const ID_CTX_EFFORT: i32 = 244;
+const ID_CTX_OUT: i32 = 245;
+const ID_CTX_BROWSE: usize = 246;
 const ID_WORKERS: i32 = 121;
 const ID_QUEUE: i32 = 122;
 const ID_MEMORY: i32 = 123;
@@ -92,10 +110,11 @@ const BN_CLICKED: usize = 0;
 const TCM_INSERTITEMW: u32 = 0x133E;
 const TCM_GETCURSEL: u32 = 0x130B;
 
-const TABS: [&str; 5] = [
+const TABS: [&str; 6] = [
     "Quality",
     "Folders",
     "Clipboard and general",
+    "Context menu",
     "Online (optional)",
     "Limits",
 ];
@@ -390,7 +409,15 @@ fn build(hwnd: HWND, app: &Arc<App>) {
         ID_NOTIFY,
         cfg.notifications,
     );
-    b.y += 34;
+    b.y += 26;
+    b.check(
+        L,
+        W,
+        "Start compressing as soon as files are dropped on the window",
+        ID_START_ON_DROP,
+        cfg.start_on_drop,
+    );
+    b.y += 32;
     b.check(
         L,
         W,
@@ -434,8 +461,137 @@ fn build(hwnd: HWND, app: &Arc<App>) {
     b.edit(L + 200, 140, &cfg.hotkeys.copy_latest, ID_HOTKEY, false, 0);
     b.label_at(L + 360, 240, "for example Ctrl+Alt+C");
 
-    // ---- tab 3: online service ----
+    // ---- tab 3: Windows context menu ----
     b.page = 3;
+    b.y = TOP;
+    let cm = &cfg.context_menu;
+    b.note(
+        L,
+        W,
+        32,
+        "Add MediaCompact to the Windows right-click menu in File Explorer for picture files and folders. Entries are per-user and are removed when you turn this off or uninstall MediaCompact.",
+        -1,
+    );
+    b.y += 38;
+    b.check(
+        L,
+        W,
+        "Show MediaCompact in the Windows right-click menu",
+        ID_CTX_ON,
+        cm.enabled,
+    );
+    b.y += 24;
+    b.check(
+        L + 20,
+        W - 20,
+        "Compress with MediaCompact (quick, uses the profile below)",
+        ID_CTX_COMPRESS,
+        cm.compress,
+    );
+    b.y += 22;
+    b.check(
+        L + 20,
+        W - 20,
+        "Compress with Options... (choose settings in a dialog)",
+        ID_CTX_OPTIONS,
+        cm.compress_options,
+    );
+    b.y += 22;
+    b.check(
+        L + 20,
+        W - 20,
+        "Compress Folder",
+        ID_CTX_FOLDER,
+        cm.compress_folder,
+    );
+    b.y += 22;
+    b.check(
+        L + 40,
+        W - 40,
+        "Compress Folder includes sub-folders",
+        ID_CTX_RECURSIVE,
+        cm.recursive_folders,
+    );
+    b.y += 22;
+    b.check(
+        L + 20,
+        W - 20,
+        "Show the entries for picture files",
+        ID_CTX_FILES,
+        cm.files,
+    );
+    b.y += 22;
+    b.check(
+        L + 20,
+        W - 20,
+        "Show the entries for folders",
+        ID_CTX_FOLDERS,
+        cm.folders,
+    );
+    b.y += 22;
+    b.check(
+        L + 20,
+        W - 20,
+        "Group the entries in one MediaCompact submenu",
+        ID_CTX_SUBMENU,
+        cm.as_submenu,
+    );
+    b.y += 26;
+    b.label_at(L, 110, "File types:");
+    let has = |e: &str| cm.file_types.iter().any(|t| t.eq_ignore_ascii_case(e));
+    b.check(L + 118, 70, "PNG", ID_CTX_PNG, has("png"));
+    b.check(L + 190, 70, "JPEG", ID_CTX_JPEG, has("jpg") || has("jpeg"));
+    b.check(L + 262, 70, "BMP", ID_CTX_BMP, has("bmp"));
+    b.check(L + 334, 80, "WebP", ID_CTX_WEBP, has("webp"));
+    b.y += 26;
+    b.label_at(L, 160, "Quick profile: quality");
+    let names: Vec<&str> = PRESETS.iter().map(|p| p.name).collect();
+    b.combo(
+        L + 200,
+        400,
+        ID_CTX_QUALITY,
+        &names,
+        preset_index(cm.profile_mode, cm.profile_reduction_percent),
+    );
+    b.y += 26;
+    b.label_at(L, 160, "File type");
+    b.combo(
+        L + 200,
+        400,
+        ID_CTX_FORMAT,
+        &FORMATS.map(|f| f.0),
+        FORMATS
+            .iter()
+            .position(|f| f.1 == cm.profile_format)
+            .unwrap_or(0),
+    );
+    b.y += 26;
+    b.label_at(L, 160, "Speed");
+    b.combo(
+        L + 200,
+        400,
+        ID_CTX_EFFORT,
+        &EFFORTS.map(|e| e.0),
+        EFFORTS
+            .iter()
+            .position(|e| e.1 == cm.profile_effort)
+            .unwrap_or(0),
+    );
+    b.y += 26;
+    b.label_at(L, 160, "Save copies in");
+    b.edit(L + 200, 290, &cm.profile_output, ID_CTX_OUT, false, 0);
+    b.button(L + 500, 80, "Browse...", ID_CTX_BROWSE, false);
+    b.y += 26;
+    b.note(
+        L,
+        W,
+        18,
+        "Leave \"Save copies in\" empty to save each smaller copy beside its original. Originals are always kept.",
+        -1,
+    );
+
+    // ---- tab 4: online service ----
+    b.page = 4;
     b.y = TOP;
     let ex = &cfg.external;
     b.note(
@@ -538,8 +694,8 @@ fn build(hwnd: HWND, app: &Arc<App>) {
         ID_EXT_USAGE,
     );
 
-    // ---- tab 4: limits ----
-    b.page = 4;
+    // ---- tab 5: limits ----
+    b.page = 5;
     b.y = TOP;
     b.note(
         L,
@@ -597,6 +753,7 @@ fn build(hwnd: HWND, app: &Arc<App>) {
     show_page(0);
     update_preset(hwnd);
     update_online(hwnd);
+    update_ctx(hwnd);
 
     // ---- always visible ----
     b.page = 0;
@@ -648,6 +805,33 @@ fn update_preset(hwnd: HWND) {
 }
 
 /// Enables the online-service fields that currently matter.
+/// Enables the context-menu controls that currently matter.
+fn update_ctx(hwnd: HWND) {
+    let on = checked(hwnd, ID_CTX_ON);
+    let files = checked(hwnd, ID_CTX_FILES);
+    let folders = checked(hwnd, ID_CTX_FOLDERS);
+    let folder_action = checked(hwnd, ID_CTX_FOLDER);
+    for id in [
+        ID_CTX_COMPRESS,
+        ID_CTX_OPTIONS,
+        ID_CTX_FOLDER,
+        ID_CTX_FILES,
+        ID_CTX_FOLDERS,
+        ID_CTX_SUBMENU,
+        ID_CTX_QUALITY,
+        ID_CTX_FORMAT,
+        ID_CTX_EFFORT,
+        ID_CTX_OUT,
+        ID_CTX_BROWSE as i32,
+    ] {
+        ui::enable(hwnd, id, on);
+    }
+    ui::enable(hwnd, ID_CTX_RECURSIVE, on && folders && folder_action);
+    for id in [ID_CTX_PNG, ID_CTX_JPEG, ID_CTX_BMP, ID_CTX_WEBP] {
+        ui::enable(hwnd, id, on && files);
+    }
+}
+
 fn update_online(hwnd: HWND) {
     let on = checked(hwnd, ID_EXT_ON);
     let custom = selected(hwnd, ID_EXT_SERVICE) == 1;
@@ -718,6 +902,44 @@ fn read(hwnd: HWND, current: &Config) -> Result<Config, String> {
     c.clipboard.save_original = checked(hwnd, ID_SAVE_ORIG);
     c.notifications = checked(hwnd, ID_NOTIFY);
     c.startup = checked(hwnd, ID_STARTUP);
+    c.start_on_drop = checked(hwnd, ID_START_ON_DROP);
+    let cm = &mut c.context_menu;
+    cm.enabled = checked(hwnd, ID_CTX_ON);
+    cm.compress = checked(hwnd, ID_CTX_COMPRESS);
+    cm.compress_options = checked(hwnd, ID_CTX_OPTIONS);
+    cm.compress_folder = checked(hwnd, ID_CTX_FOLDER);
+    cm.recursive_folders = checked(hwnd, ID_CTX_RECURSIVE);
+    cm.files = checked(hwnd, ID_CTX_FILES);
+    cm.folders = checked(hwnd, ID_CTX_FOLDERS);
+    cm.as_submenu = checked(hwnd, ID_CTX_SUBMENU);
+    let mut types = Vec::new();
+    if checked(hwnd, ID_CTX_PNG) {
+        types.push("png".to_string());
+    }
+    if checked(hwnd, ID_CTX_JPEG) {
+        types.push("jpg".to_string());
+        types.push("jpeg".to_string());
+    }
+    if checked(hwnd, ID_CTX_BMP) {
+        types.push("bmp".to_string());
+    }
+    if checked(hwnd, ID_CTX_WEBP) {
+        types.push("webp".to_string());
+    }
+    cm.file_types = types;
+    let q = selected(hwnd, ID_CTX_QUALITY).min(PRESETS.len() - 1);
+    let preset = &PRESETS[q];
+    cm.profile_mode = preset.mode;
+    if preset.mode == Mode::Reduced {
+        cm.profile_reduction_percent = if q == 6 {
+            current.context_menu.profile_reduction_percent
+        } else {
+            preset.reduction
+        };
+    }
+    cm.profile_format = FORMATS[selected(hwnd, ID_CTX_FORMAT).min(FORMATS.len() - 1)].1;
+    cm.profile_effort = EFFORTS[selected(hwnd, ID_CTX_EFFORT).min(EFFORTS.len() - 1)].1;
+    cm.profile_output = text(hwnd, ID_CTX_OUT).trim().to_string();
     c.resources.workers = num(hwnd, ID_WORKERS, "Workers")?;
     c.resources.queue_limit = num(hwnd, ID_QUEUE, "Queue limit")?;
     c.resources.memory_mb = num(hwnd, ID_MEMORY, "Memory budget")?;
@@ -918,6 +1140,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
                 ID_FOLDER_SETTINGS => edit_folder(hwnd),
+                ID_CTX_BROWSE => {
+                    let current = text(hwnd, ID_CTX_OUT);
+                    let start = Some(current.trim())
+                        .filter(|t| t.contains('\\'))
+                        .map(std::path::Path::new);
+                    if let Some(dir) = super::picker::folder(
+                        hwnd,
+                        super::picker::Purpose::CopiesFolder,
+                        start,
+                    ) {
+                        ui::set_text(hwnd, ID_CTX_OUT, &dir.display().to_string());
+                    }
+                }
+                x if matches!(
+                    x as i32,
+                    ID_CTX_ON | ID_CTX_FILES | ID_CTX_FOLDERS | ID_CTX_FOLDER
+                ) && code == BN_CLICKED =>
+                {
+                    update_ctx(hwnd);
+                }
                 x if x == ID_FOLDERS as usize && code == LBN_DBLCLK => edit_folder(hwnd),
                 ID_EDIT_FILE => {
                     let path = super::app().cfg_path.clone();

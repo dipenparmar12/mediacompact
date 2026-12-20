@@ -98,3 +98,116 @@ fn compressed_outcome_keeps_the_hashes_needed_for_safe_file_management() {
         other => panic!("expected Smaller, got {other:?}"),
     }
 }
+
+#[test]
+fn drop_start_setting_defaults_on_and_parses_off() {
+    let cfg = Config::default();
+    assert!(cfg.start_on_drop);
+    let off: Config = serde_json::from_str(r#"{"start_on_drop": false}"#).unwrap();
+    assert!(!off.start_on_drop);
+    assert!(off.context_menu.enabled == false, "context menu starts off");
+}
+
+#[test]
+fn context_menu_plan_registers_and_cleans_up_expected_entries() {
+    use mediacompact::app::context_menu::{RegOp, plan};
+    use mediacompact::config::ContextMenu;
+    let exe = PathBuf::from(r"C:\Apps\MediaCompact\mediacompact-tray.exe");
+    let mut cfg = Config::default();
+    // Off: only removals, no writes.
+    let off = plan(&cfg, &exe);
+    assert!(off.iter().all(|op| matches!(op, RegOp::DeleteTree(_))));
+    assert!(off.len() >= 5 * 4);
+
+    cfg.context_menu = ContextMenu {
+        enabled: true,
+        as_submenu: true,
+        recursive_folders: true,
+        file_types: vec!["png".into()],
+        ..ContextMenu::default()
+    };
+    let ops = plan(&cfg, &exe);
+    let has = |path: &str, name: &str, value: &str| {
+        ops.iter().any(|op| {
+            matches!(op, RegOp::SetString { path: p, name: n, value: v }
+                if p == path && n == name && v == value)
+        })
+    };
+    assert!(has(
+        r"Software\Classes\SystemFileAssociations\.png\shell\MediaCompact",
+        "Icon",
+        exe.to_string_lossy().as_ref()
+    ));
+    assert!(has(
+        r"Software\Classes\SystemFileAssociations\.png\shell\MediaCompact",
+        "SubCommands",
+        ""
+    ));
+    assert!(has(
+        r"Software\Classes\SystemFileAssociations\.png\shell\MediaCompact\shell\Compress\command",
+        "",
+        &format!("\"{}\" --context compress \"%1\"", exe.display())
+    ));
+    assert!(has(
+        r"Software\Classes\SystemFileAssociations\.png\shell\MediaCompact\shell\CompressOptions\command",
+        "",
+        &format!("\"{}\" --context options \"%1\"", exe.display())
+    ));
+    assert!(has(
+        r"Software\Classes\Directory\shell\MediaCompact\shell\CompressFolder\command",
+        "",
+        &format!("\"{}\" --context folder --recursive \"%1\"", exe.display())
+    ));
+    assert!(has(
+        r"Software\Classes\Directory\Background\shell\MediaCompact\shell\CompressFolder\command",
+        "",
+        &format!("\"{}\" --context folder --recursive \"%V\"", exe.display())
+    ));
+    // Only the enabled picture type gets entries.
+    assert!(!ops.iter().any(|op| matches!(op,
+        RegOp::SetString { path, .. } if path.contains(r"\.jpg\shell\MediaCompact") && !path.ends_with("MediaCompact"))));
+    assert!(!ops.iter().any(|op| matches!(op,
+        RegOp::SetString { path, name, .. } if path == r"Software\Classes\SystemFileAssociations\.jpg\shell\MediaCompact" && name == "Icon")));
+
+    // Individual entries layout.
+    cfg.context_menu.as_submenu = false;
+    let ops2 = plan(&cfg, &exe);
+    let has2 = |path: &str, name: &str, value: &str| {
+        ops2.iter().any(|op| {
+            matches!(op, RegOp::SetString { path: p, name: n, value: v }
+                if p == path && n == name && v == value)
+        })
+    };
+    assert!(has2(
+        r"Software\Classes\SystemFileAssociations\.png\shell\MediaCompact.Compress",
+        "MultiSelectModel",
+        "Player"
+    ));
+    assert!(has2(
+        r"Software\Classes\SystemFileAssociations\.png\shell\MediaCompact.Compress\command",
+        "",
+        &format!("\"{}\" --context compress \"%1\"", exe.display())
+    ));
+}
+
+#[test]
+fn context_quick_rule_uses_the_profile_and_keeps_originals() {
+    use mediacompact::app::context_menu::quick_rule;
+    use mediacompact::config::{Destination, Format, Mode, Originals};
+    let mut cfg = Config::default();
+    cfg.context_menu.profile_mode = Mode::Reduced;
+    cfg.context_menu.profile_reduction_percent = 25;
+    cfg.context_menu.profile_format = Format::Webp;
+    cfg.context_menu.profile_output = r"D:\Small".into();
+    let rule = quick_rule(&cfg);
+    assert_eq!(rule.mode, Some(Mode::Reduced));
+    assert_eq!(rule.reduction_percent, Some(25));
+    assert_eq!(rule.format, Some(Format::Webp));
+    assert_eq!(rule.originals(), Originals::Keep);
+    assert_eq!(
+        rule.destination,
+        Destination::Dedicated {
+            path: r"D:\Small".into()
+        }
+    );
+}

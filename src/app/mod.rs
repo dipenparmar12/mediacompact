@@ -4,6 +4,8 @@
 
 pub mod clipboard;
 pub mod compress_ui;
+pub mod context_menu;
+pub mod context_ui;
 pub mod icon;
 pub mod picker;
 pub mod preview;
@@ -39,6 +41,7 @@ pub const WM_RELOADED: u32 = WM_APP + 3;
 pub const WM_EXIT: u32 = WM_APP + 4;
 pub const WM_BALLOON: u32 = WM_APP + 5;
 pub const WM_STATE: u32 = WM_APP + 6;
+pub const WM_CONTEXT_OPTIONS: u32 = WM_APP + 7;
 
 const BALLOON_MIN_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -94,6 +97,8 @@ pub struct App {
     next_batch: AtomicU64,
     /// A config file that failed validation at start: saving settings must back it up first.
     pub config_was_invalid: bool,
+    /// Paths from a context-menu "Compress with Options..." request, waiting for the UI thread.
+    pending_context: Mutex<Option<Vec<PathBuf>>>,
 }
 
 static APP: OnceLock<Arc<App>> = OnceLock::new();
@@ -181,11 +186,22 @@ impl App {
         );
     }
 
-    /// Applies a validated config: engine, queue bound, workers, watchers, start-with-Windows.
+    pub fn take_pending_context(&self) -> Option<Vec<PathBuf>> {
+        self.pending_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Applies a validated config: engine, queue bound, workers, watchers, start-with-Windows,
+    /// and the Explorer context menu entries (removed when turned off).
     pub fn apply_config(self: &Arc<Self>, cfg: Config) {
         self.queue.set_limit(cfg.resources.queue_limit as usize);
         let want = cfg.resources.workers as usize;
         let startup_wanted = cfg.startup;
+        if let Err(e) = context_menu::apply(&cfg) {
+            log::warn(&format!("context menu not updated: {e}"));
+        }
         self.engine.set_config(cfg);
         while self.dispatchers.load(Ordering::Relaxed) < want {
             self.dispatchers.fetch_add(1, Ordering::Relaxed);
@@ -810,6 +826,33 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
                 ..Resp::ok()
             }
         }
+        Req::Context {
+            action,
+            paths,
+            recursive,
+        } => match action.as_str() {
+            "options" => {
+                *app.pending_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(paths);
+                app.post(WM_CONTEXT_OPTIONS);
+                Resp::ok()
+            }
+            "compress" | "folder" => {
+                let cfg = app.engine.config();
+                let rec = recursive.unwrap_or(cfg.context_menu.recursive_folders);
+                let rule = context_menu::quick_rule(&cfg);
+                let accepted = context_menu::start_batch(app, &paths, rec, rule);
+                app.post(WM_STATE);
+                if accepted == 0 {
+                    Resp::err("No supported pictures were found in the selected items")
+                } else {
+                    Resp {
+                        message: Some(format!("queued {accepted} picture(s)")),
+                        ..Resp::ok()
+                    }
+                }
+            }
+            other => Resp::err(format!("unknown context action {other:?}")),
+        },
         Req::CacheClean => Resp::with_clean(&app.engine.maintenance()),
         Req::Reload => match app.reload_from_disk() {
             Ok(()) => Resp::ok(),
@@ -933,6 +976,7 @@ pub fn run_tray() -> i32 {
         batches: Mutex::new(std::collections::HashMap::new()),
         next_batch: AtomicU64::new(0),
         config_was_invalid: invalid.is_some(),
+        pending_context: Mutex::new(None),
     });
     let _ = APP.set(app.clone());
     app.restore_pauses();

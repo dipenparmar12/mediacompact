@@ -25,7 +25,7 @@ use crate::progress::{self, Item, Outcome, State};
 use crate::queue::{Area, Hold};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -55,6 +55,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static FONT: AtomicIsize = AtomicIsize::new(0);
+static NEXT_STAGED_ID: AtomicU64 = AtomicU64::new(0);
+/// Dropped files waiting for the user to press Start (when "start on drop" is off).
+static STAGED: Mutex<Vec<Staged>> = Mutex::new(Vec::new());
+
+struct Staged {
+    id: u64,
+    path: PathBuf,
+    size: u64,
+}
 static HEAD_FONT: AtomicIsize = AtomicIsize::new(0);
 static VIEW: Mutex<View> = Mutex::new(View {
     rows: Vec::new(),
@@ -77,6 +86,8 @@ struct View {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    /// Dropped and waiting for the user to press Start.
+    Staged,
     Waiting,
     Running,
     Smaller,
@@ -167,6 +178,7 @@ const ID_FOLDERS: usize = 317;
 const ID_WATCHED: usize = 318;
 const ID_SETTINGS: usize = 319;
 const ID_DELETE_ORIGINALS: usize = 320;
+const ID_START: usize = 321;
 const CM_OPEN: usize = 400;
 const CM_SHOW: usize = 401;
 const CM_RUN_NEXT: usize = 402;
@@ -440,6 +452,7 @@ fn build(hwnd: HWND, dpi: u32) {
     let button = |b: &mut ui::Builder, text: &str, id: usize, style: u32| {
         b.child("BUTTON", text, style | WS_TABSTOP, 0, r, id as i32)
     };
+    button(&mut b, "Start", ID_START, 0);
     button(&mut b, "Pause", ID_PAUSE, BS_SPLITBUTTON);
     button(&mut b, "Stop all", ID_STOP_ALL, 0);
     button(&mut b, "Run next", ID_RUN_NEXT, 0);
@@ -503,12 +516,13 @@ fn layout(hwnd: HWND) {
     let bh = p(28);
     let mut x = p(M);
     for (id, bw, gap_after) in [
-        (ID_PAUSE, 100, 8),
-        (ID_STOP_ALL, 80, 20),
-        (ID_RUN_NEXT, 80, 8),
-        (ID_REMOVE, 80, 8),
-        (ID_RETRY, 72, 8),
-        (ID_DELETE_ORIGINALS, 128, 0),
+        (ID_START, 64, 8),
+        (ID_PAUSE, 92, 8),
+        (ID_STOP_ALL, 76, 16),
+        (ID_RUN_NEXT, 76, 8),
+        (ID_REMOVE, 76, 8),
+        (ID_RETRY, 64, 8),
+        (ID_DELETE_ORIGINALS, 124, 0),
     ] {
         place(id as i32, x, buttons_y, p(bw), bh);
         x += p(bw + gap_after);
@@ -678,10 +692,38 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
 
 fn shown(kind: Kind, filter: usize) -> bool {
     match filter {
-        1 => matches!(kind, Kind::Waiting | Kind::Running),
-        2 => !matches!(kind, Kind::Waiting | Kind::Running),
+        1 => matches!(kind, Kind::Staged | Kind::Waiting | Kind::Running),
+        2 => !matches!(kind, Kind::Staged | Kind::Waiting | Kind::Running),
         3 => matches!(kind, Kind::Failed | Kind::Stopped),
         _ => true,
+    }
+}
+
+fn staged_row(s: &Staged) -> Row {
+    Row {
+        id: s.id,
+        path: s.path.clone(),
+        kind: Kind::Staged,
+        cols: [
+            file_name(&s.path),
+            "Ready to start".into(),
+            if s.size > 0 {
+                win::human(s.size)
+            } else {
+                String::new()
+            },
+            s.path
+                .parent()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default(),
+        ],
+        frac: 0.0,
+        output: None,
+        paused: false,
+        stopping: false,
+        source_hash: None,
+        output_hash: None,
+        verified: false,
     }
 }
 
@@ -745,13 +787,23 @@ fn refresh(hwnd: HWND) {
     let mut waiting: Vec<&Item> = snap.items.iter().filter(|i| i.is_waiting()).collect();
     waiting.sort_by_key(|i| (order.get(&i.path).copied().unwrap_or(usize::MAX), i.id));
     let done = snap.items.iter().rev().filter(|i| i.is_done());
-    let rows: Vec<Row> = running
+    let mut rows: Vec<Row> = running
         .into_iter()
-        .chain(waiting)
-        .chain(done)
         .map(|i| row_of(app, i, &snap.items))
-        .filter(|r| shown(r.kind, filter))
         .collect();
+    if shown(Kind::Staged, filter) {
+        let staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+        rows.extend(staged.iter().map(staged_row));
+    }
+    rows.extend(
+        waiting
+            .into_iter()
+            .map(|i| row_of(app, i, &snap.items)),
+    );
+    rows.extend(
+        done.map(|i| row_of(app, i, &snap.items)),
+    );
+    rows.retain(|r| shown(r.kind, filter));
 
     let mut v = VIEW.lock().unwrap_or_else(|e| e.into_inner());
     let same_rows =
@@ -829,6 +881,7 @@ fn update_texts(hwnd: HWND, app: &App, snap: &progress::Snapshot) {
     let t = &snap.totals;
     let q = app.queue.stats();
     let suspended = app.engine.suspended_reason();
+    let staged = STAGED.lock().unwrap_or_else(|e| e.into_inner()).len();
     let head = if t.active() {
         if q.paused {
             format!("Paused: {} of {} done", t.finished, t.total)
@@ -841,11 +894,16 @@ fn update_texts(hwnd: HWND, app: &App, snap: &progress::Snapshot) {
                 t.total
             )
         }
-    } else if t.total > 0 && !snap.items.is_empty() {
+    } else if t.total > 0 && !snap.items.is_empty() && staged == 0 {
         format!(
             "Done: {} picture{} checked",
             t.total,
             if t.total == 1 { "" } else { "s" }
+        )
+    } else if staged > 0 {
+        format!(
+            "{staged} picture{} ready to start",
+            if staged == 1 { "" } else { "s" }
         )
     } else {
         "Nothing to compress right now".into()
@@ -876,6 +934,10 @@ fn update_texts(hwnd: HWND, app: &App, snap: &progress::Snapshot) {
     }
     if t.failed > 0 {
         parts.push(format!("{} failed", t.failed));
+    }
+    if staged > 0 {
+        parts.push(format!("{staged} ready to start"));
+        parts.push("press Start to compress".into());
     }
     if t.saved_bytes() > 0 {
         parts.push(format!("{} saved", win::human(t.saved_bytes())));
@@ -950,6 +1012,11 @@ fn update_buttons(hwnd: HWND) {
         ID_DELETE_ORIGINALS as i32,
         v.rows.iter().any(|r| r.manageable().is_some()),
     );
+    let any_staged = !STAGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    ui::enable(hwnd, ID_START as i32, any_staged);
 }
 
 /// The selected rows, with what post-compression actions need.
@@ -1012,9 +1079,16 @@ fn remove(hwnd: HWND) {
     let sel = selection(hwnd);
     let waiting = paths_of(&sel, |k| k == Kind::Waiting);
     let running = paths_of(&sel, |k| k == Kind::Running);
+    let staged: Vec<PathBuf> = paths_of(&sel, |k| k == Kind::Staged);
+    if !staged.is_empty() {
+        STAGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|s| !staged.contains(&s.path));
+    }
     let done: Vec<u64> = sel
         .iter()
-        .filter(|s| !matches!(s.1, Kind::Waiting | Kind::Running))
+        .filter(|s| matches!(s.1, Kind::Smaller | Kind::Unchanged | Kind::Skipped | Kind::Failed | Kind::Stopped))
         .map(|s| s.2)
         .collect();
     if !waiting.is_empty() {
@@ -1357,11 +1431,11 @@ fn command(hwnd: HWND, id: usize, code: usize) {
         CM_DELETE_ORIGINAL => delete_originals(hwnd, manageable_of(&selection(hwnd))),
         CM_REPLACE_ORIGINAL => replace_originals(hwnd, manageable_of(&selection(hwnd))),
         ID_DELETE_ORIGINALS => delete_originals(hwnd, all_manageable()),
+        ID_START => start_staged(hwnd),
         ID_ADD_FILES => {
             let files = picker::pick(hwnd, picker::Purpose::CompressFiles, None);
             if !files.is_empty() {
-                tray::batches_paused_note(app);
-                app.start_batch(files, false, None);
+                submit_files(app, files);
                 refresh_if_open();
             }
         }
@@ -1557,9 +1631,49 @@ fn on_drop(hwnd: HWND, app: &App, drop: HDROP) {
         );
         return;
     }
+    submit_files(app, files);
+    refresh_if_open();
+}
+
+/// Compresses `files` right away or stages them until the user presses Start, depending on the
+/// "start on drop" setting.
+fn submit_files(app: &App, files: Vec<PathBuf>) {
+    if app.engine.config().start_on_drop {
+        tray::batches_paused_note(app);
+        app.start_batch(files, false, None);
+    } else {
+        let mut staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = NEXT_STAGED_ID.load(Ordering::Relaxed);
+        for f in files {
+            if staged.iter().any(|s| s.path == f) {
+                continue;
+            }
+            next += 1;
+            let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+            staged.push(Staged {
+                id: next,
+                path: f,
+                size,
+            });
+        }
+        NEXT_STAGED_ID.store(next, Ordering::Relaxed);
+    }
+}
+
+/// Moves the staged files into the queue.
+fn start_staged(hwnd: HWND) {
+    let files: Vec<PathBuf> = {
+        let mut staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+        staged.drain(..).map(|s| s.path).collect()
+    };
+    if files.is_empty() {
+        return;
+    }
+    let app = super::app();
     tray::batches_paused_note(app);
     app.start_batch(files, false, None);
     refresh_if_open();
+    let _ = hwnd;
 }
 
 fn notify(hwnd: HWND, lp: LPARAM) -> LRESULT {

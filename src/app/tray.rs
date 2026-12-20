@@ -1,8 +1,9 @@
 //! The hidden main window, tray icon and context menu.
 
 use super::{
-    App, TrayState, WM_BALLOON, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE, WM_TRAY, clipboard,
-    compress_ui, icon, picker, preview, progress_ui, settings, toast, win,
+    App, TrayState, WM_BALLOON, WM_CONTEXT_OPTIONS, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE,
+    WM_TRAY, clipboard, compress_ui, context_ui, icon, picker, preview, progress_ui, settings, toast,
+    win,
 };
 use crate::config::parse_hotkey;
 use crate::queue::{Area, Hold};
@@ -654,6 +655,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             settings::open(app);
             0
         }
+        WM_CONTEXT_OPTIONS => {
+            if let Some(paths) = app.take_pending_context() {
+                context_ui::open(app, paths);
+            }
+            0
+        }
         WM_RELOADED => {
             register_hotkey(app);
             update_tip(app);
@@ -759,6 +766,7 @@ pub fn run(app: &Arc<App>) -> i32 {
                 && !progress_ui::pre_translate(&msg)
                 && !compress_ui::pre_translate(&msg)
                 && !preview::pre_translate(&msg)
+                && !context_ui::pre_translate(&msg)
             {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);

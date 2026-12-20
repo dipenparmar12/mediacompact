@@ -16,7 +16,8 @@ use std::process::Command;
 use std::time::Duration;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+    RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
+    RegSetValueExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW,
@@ -177,6 +178,29 @@ fn install(silent: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Removes every Explorer context menu key MediaCompact may have created (per-user).
+fn remove_context_menu() {
+    let mut roots: Vec<String> = ["png", "bmp", "jpg", "jpeg", "webp"]
+        .iter()
+        .map(|e| format!(r"Software\Classes\SystemFileAssociations\.{e}\shell"))
+        .collect();
+    roots.push(r"Software\Classes\Directory\shell".into());
+    roots.push(r"Software\Classes\Directory\Background\shell".into());
+    roots.push(r"Software\Classes\*\shell".into());
+    for root in roots {
+        for verb in [
+            "MediaCompact",
+            "MediaCompact.Compress",
+            "MediaCompact.CompressOptions",
+            "MediaCompact.CompressFolder",
+        ] {
+            let key = wide(format!(r"{root}\{verb}"));
+            // SAFETY: NUL-terminated key path; a missing key is fine.
+            unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
+        }
+    }
+}
+
 fn uninstall(silent: bool) -> Result<(), String> {
     if !silent
         && dialog(
@@ -204,6 +228,7 @@ fn uninstall(silent: bool) -> Result<(), String> {
     let k = wide(TOAST_APP_ID_KEY);
     // SAFETY: valid NUL-terminated key path; the key has no subkeys.
     unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, k.as_ptr()) };
+    remove_context_menu();
     // App-owned temporary data only: the clipboard cache, logs and notification pictures.
     let data = data_dir();
     for sub in ["cache", "logs", "previews"] {
