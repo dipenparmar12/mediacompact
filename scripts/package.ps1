@@ -20,7 +20,7 @@ if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
 
 $out = Join-Path $root "releases"
 Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory $out | Out-Null
+New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item $env:MC_TRAY_EXE (Join-Path $out "MediaCompact-x64.exe")
 Copy-Item $env:MC_CLI_EXE (Join-Path $out "mediacompact.exe")
 Copy-Item (Join-Path $TargetDir "installer\release\mediacompact-setup.exe") (Join-Path $out "MediaCompact-Setup-x64.exe")
@@ -28,7 +28,7 @@ Copy-Item (Join-Path $TargetDir "installer\release\mediacompact-setup.exe") (Joi
 # Portable bundle: portable.txt next to the exe keeps all data in .\data
 $stage = Join-Path $env:TEMP "mediacompact-portable-stage"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory $stage | Out-Null
+New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item $env:MC_TRAY_EXE (Join-Path $stage "mediacompact-tray.exe")
 Copy-Item $env:MC_CLI_EXE (Join-Path $stage "mediacompact.exe")
 Set-Content (Join-Path $stage "portable.txt") "Portable mode: settings, history, cache and logs are kept in the 'data' folder next to this file. Delete this file to use %LOCALAPPDATA%\MediaCompact instead."
