@@ -28,7 +28,9 @@ src/
   ipc.rs               named pipe, current-user DACL, typed requests
   app/                 tray, hidden window, watcher, clipboard, startup, icon;
                        settings.rs (five tabs), rules.rs (folder dialog), ui.rs (control helpers, presets),
-                       compress_ui.rs (Compress Folders window), picker.rs (standard Windows picker, COM)
+                       compress_ui.rs (Compress Folders window), picker.rs (standard Windows picker, COM),
+                       progress_ui.rs (queue, progress, drag-and-drop and post-compression actions),
+                       preview.rs (side-by-side original/compressed preview)
   cli.rs               commands, routing to a running instance
   bin/mediacompact-tray.rs   main.rs (CLI)
 ```
@@ -60,7 +62,8 @@ do use Windows-specific file attribute checks, so the whole crate is Windows-onl
    naming). Only if that misses is the content hashed (streaming BLAKE3); the hash catches the same
    bytes under another name, and the app's own outputs across restarts.
 3. The governor runs at the job boundary (never on a timer). CPU is sampled over a short window
-   only when a job is about to run.
+   only when a job is about to run. When more than one worker is configured, `acquire` also caps
+   the number of running workers from free RAM and CPU, so extra workers only run with headroom.
 4. A worker process is started at below-normal priority, placed in a Job Object (process memory
    limit = configured budget + 48 MB, optional hard CPU cap, kill-on-close), and given the request on
    stdin. The host waits on the process handle (no polling) up to the timeout + 5 s, then

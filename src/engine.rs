@@ -201,17 +201,79 @@ impl Engine {
         lock(&self.suspended).clone()
     }
 
-    /// Waits for a free worker slot. `None` if the user stopped `path` meanwhile.
+    /// Waits for a free worker slot. The configured limit is capped by the resource governor,
+    /// so several workers only run at once when the computer has RAM and CPU headroom.
+    /// Returns `None` if the user stopped `path` meanwhile.
     fn acquire(&self, path: &Path) -> Option<SlotGuard<'_>> {
         let mut n = lock(&self.slots.in_use);
-        while *n >= self.config().resources.workers as usize {
+        loop {
             if lock(&self.stops).contains(path) {
                 return None;
             }
+            if *n == 0 {
+                *n = 1;
+                return Some(SlotGuard(&self.slots));
+            }
+            let cfg = self.config();
+            let configured = cfg.resources.workers.max(1) as usize;
+            let limit = if *n < configured && configured > 1 {
+                resources::live_parallel_limit(&cfg).min(configured)
+            } else {
+                configured
+            };
+            if *n < limit {
+                *n += 1;
+                return Some(SlotGuard(&self.slots));
+            }
             n = self.slots.cv.wait(n).unwrap_or_else(|e| e.into_inner());
         }
-        *n += 1;
-        Some(SlotGuard(&self.slots))
+    }
+
+    /// Moves a verified original to the Recycle Bin. Both files are checked against the hashes
+    /// the worker reported first, so a changed file is never removed.
+    pub fn recycle_original(
+        &self,
+        source: &Path,
+        source_hash: &str,
+        optimized: &Path,
+        output_hash: &str,
+    ) -> Result<(), String> {
+        crate::storage::archive::recycle_verified(source, source_hash, optimized, output_hash)
+            .map_err(|e| e.to_string())?;
+        log::info(&format!(
+            "original moved to the Recycle Bin: {}",
+            source.display()
+        ));
+        Ok(())
+    }
+
+    /// Replaces a verified original with its verified smaller copy and removes the now-duplicate
+    /// copy. Both files are checked against the worker's hashes first.
+    pub fn replace_original(
+        &self,
+        source: &Path,
+        source_hash: &str,
+        optimized: &Path,
+        output_hash: &str,
+    ) -> Result<(), String> {
+        crate::storage::archive::replace_verified(source, source_hash, optimized, output_hash)
+            .map_err(|e| e.to_string())?;
+        if !source
+            .as_os_str()
+            .eq_ignore_ascii_case(optimized.as_os_str())
+        {
+            let _ = std::fs::remove_file(optimized);
+        }
+        {
+            let mut idx = lock(&self.index);
+            idx.forget_output(optimized);
+            let _ = idx.save();
+        }
+        log::info(&format!(
+            "original replaced with its smaller copy: {}",
+            source.display()
+        ));
+        Ok(())
     }
 
     fn effective(&self, job: &Job, ov: &Overrides) -> (Config, Option<crate::config::FolderRule>) {

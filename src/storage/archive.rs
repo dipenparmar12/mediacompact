@@ -147,6 +147,78 @@ fn open_verified(
     Ok((original, copy))
 }
 
+/// Replaces a verified source with its verified smaller copy, keeping the source's name and
+/// location. The copy is written to a temp file beside the source, synced, checked, and renamed
+/// over the source in one step. If either file changed or anything fails, the source is left
+/// untouched.
+pub fn replace_verified(
+    source: &Path,
+    source_hash: &str,
+    optimized: &Path,
+    optimized_hash: &str,
+) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let source = std::path::absolute(source)?;
+    let optimized = std::path::absolute(optimized)?;
+    if source
+        .as_os_str()
+        .eq_ignore_ascii_case(optimized.as_os_str())
+    {
+        return Err(io::Error::other("the optimized copy is already the original"));
+    }
+    let (original, mut copy) = open_verified(&source, source_hash, &optimized, optimized_hash)?;
+    let before = original.metadata()?;
+    // open_verified hashed the copy to EOF: read it again from the start.
+    copy.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::with_capacity(before.len().min(256 * 1024 * 1024) as usize);
+    copy.read_to_end(&mut bytes)?;
+    if index::hash_bytes(&bytes) != optimized_hash {
+        return Err(io::Error::other("the optimized copy changed"));
+    }
+    drop(copy);
+    drop(original);
+
+    let dir = source.parent().unwrap_or(Path::new("."));
+    let name = source
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| io::Error::other("source has no Unicode file name"))?;
+    let tmp = dir.join(format!(
+        ".{name}.{}.mediacompact-replace-tmp",
+        std::process::id()
+    ));
+    let write = (|| -> io::Result<()> {
+        match File::create_new(&tmp) {
+            Ok(mut f) => {
+                f.write_all(&bytes)?;
+                f.sync_all()
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                let mut f = File::create_new(&tmp)?;
+                f.write_all(&bytes)?;
+                f.sync_all()
+            }
+            Err(e) => Err(e),
+        }
+    })();
+    if let Err(e) = write {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Another program must not have replaced the source while its handle was open.
+    let now = fs::symlink_metadata(&source)?;
+    if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
+        let _ = fs::remove_file(&tmp);
+        return Err(io::Error::other("the source changed"));
+    }
+    if let Err(e) = fs::rename(&tmp, &source) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Moves a verified source to the Recycle Bin, where the user can restore it.
 ///
 /// Refuses (and keeps the source) when the drive has no Recycle Bin: Windows would delete such a

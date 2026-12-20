@@ -25,6 +25,12 @@ pub enum Outcome {
         output: Option<PathBuf>,
         /// A warning that came with the result (for example: the original could not be moved).
         note: Option<String>,
+        /// Hashes reported by the worker: used to check the source and copy before they are
+        /// deleted, replaced or replaced in place from the progress window.
+        source_hash: Option<String>,
+        output_hash: Option<String>,
+        /// The worker checked the copy against the source.
+        verified: bool,
     },
     /// Nothing smaller was possible, or the file was already done.
     Unchanged(String),
@@ -44,6 +50,9 @@ impl Outcome {
                 after: r.output_bytes.unwrap_or(0),
                 output: r.output.as_ref().map(PathBuf::from),
                 note: r.reason.clone().filter(|n| !n.is_empty()),
+                source_hash: r.source_hash.clone(),
+                output_hash: r.output_hash.clone(),
+                verified: r.verified,
             },
             "cancelled" => Outcome::Cancelled,
             "error" => Outcome::Failed(if reason.is_empty() {

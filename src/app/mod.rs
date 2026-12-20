@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod compress_ui;
 pub mod icon;
 pub mod picker;
+pub mod preview;
 pub mod progress_ui;
 pub mod rules;
 pub mod settings;

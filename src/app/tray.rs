@@ -2,7 +2,7 @@
 
 use super::{
     App, TrayState, WM_BALLOON, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE, WM_TRAY, clipboard,
-    compress_ui, icon, picker, progress_ui, settings, toast, win,
+    compress_ui, icon, picker, preview, progress_ui, settings, toast, win,
 };
 use crate::config::parse_hotkey;
 use crate::queue::{Area, Hold};
@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, HMENU, MF_DISABLED, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_RIGHTBUTTON,
+    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
     WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
@@ -481,6 +481,30 @@ unsafe fn watched_menu(app: &App) -> HMENU {
     }
 }
 
+/// Shows the Watched Folders menu at a screen point (used by the progress window's quick
+/// access button). The chosen command runs the same way as from the tray menu.
+pub(super) fn show_watched_at(app: &Arc<App>, hwnd: HWND, x: i32, y: i32) {
+    // SAFETY: standard popup-menu handling for our own window; the menu is destroyed here.
+    unsafe {
+        let menu = watched_menu(app);
+        SetForegroundWindow(hwnd);
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            x,
+            y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        if id > 0 {
+            on_command(app, id as usize);
+        }
+    }
+}
+
 /// Adds or removes a watched folder and saves the settings file at once.
 fn change_watched(app: &Arc<App>, change: impl FnOnce(&mut Vec<crate::config::FolderRule>)) {
     let mut cfg = (*app.engine.config()).clone();
@@ -734,6 +758,7 @@ pub fn run(app: &Arc<App>) -> i32 {
             if !settings::pre_translate(&msg)
                 && !progress_ui::pre_translate(&msg)
                 && !compress_ui::pre_translate(&msg)
+                && !preview::pre_translate(&msg)
             {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
