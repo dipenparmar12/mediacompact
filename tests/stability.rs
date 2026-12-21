@@ -231,3 +231,65 @@ fn a_second_stop_still_finds_the_worker_and_the_run_ends_cancelled() {
     unsafe { std::env::remove_var("MEDIACOMPACT_TEST_WORKER_COOP_SLEEP_MS") };
     let _ = fs::remove_dir_all(dir);
 }
+
+// ---------- every ended job reaches the progress list ----------
+
+#[test]
+fn skipped_jobs_still_tell_the_hook_so_no_row_stays_compressing() {
+    use mediacompact::engine::{Engine, Outcome, Overrides};
+    use std::sync::Mutex;
+    init();
+    let root = std::env::temp_dir().join(format!("mediacompact-stab-hook-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("in")).unwrap();
+    let mut cfg = Config::default();
+    cfg.eligibility.min_input_kb = 0;
+    cfg.eligibility.min_savings_kb = 0;
+    cfg.resources.cpu_defer_percent = 100;
+    cfg.effort = mediacompact::config::Effort::Eco; // keeps the one real compression short
+    let e = Engine::new(root.join("data"), cfg);
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let sink = seen.clone();
+    e.set_hook(Arc::new(move |job, rep| {
+        sink.lock()
+            .unwrap()
+            .push((job.path.display().to_string(), rep.status.clone()));
+    }));
+
+    // A file that is gone.
+    let gone = root.join("in").join("gone.png");
+    let mut j = Job::new(gone.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
+    assert!(matches!(e.run_job(&mut j, &Overrides::default()), Outcome::Done(_)));
+    // A directory, which is not a regular file.
+    let dir = root.join("in").join("folder.png");
+    fs::create_dir_all(&dir).unwrap();
+    let mut j = Job::new(dir.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
+    assert!(matches!(e.run_job(&mut j, &Overrides::default()), Outcome::Done(_)));
+    // A file that was already processed.
+    let src = png_file(&root.join("in"));
+    assert_eq!(
+        e.run_manual(&src, &Overrides::default()).status,
+        "compressed"
+    );
+    let before = seen.lock().unwrap().len();
+    let mut j = Job::new(src.clone(), Origin::Folder("x".into()), Duration::ZERO);
+    let Outcome::Done(r) = e.run_job(&mut j, &Overrides::default()) else {
+        panic!("expected a result");
+    };
+    assert_eq!(r.status, "skipped", "{r:?}");
+
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter().any(|(p, s)| p.ends_with("gone.png") && s == "skipped"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|(p, s)| p.ends_with("folder.png") && s == "skipped"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.len() > before,
+        "the already-processed skip reached the hook: {seen:?}"
+    );
+    let _ = fs::remove_dir_all(root);
+}

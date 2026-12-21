@@ -336,7 +336,12 @@ impl Engine {
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Outcome::Done(Report::with(&path, "skipped", "source no longer exists"));
+                // Through `finish`, so the progress row and the batch are told it ended.
+                return self.finish(
+                    job,
+                    Report::with(&path, "skipped", "source no longer exists"),
+                    None,
+                );
             }
             Err(e) => return self.busy(job, format!("cannot read source: {e}"), None),
         };
@@ -380,19 +385,27 @@ impl Engine {
             );
         }
         if !meta.is_file() {
-            return Outcome::Done(Report::with(&path, "skipped", "not a regular file"));
+            return self.finish(
+                job,
+                Report::with(&path, "skipped", "not a regular file"),
+                None,
+            );
         }
-        if let Some(e) =
-            lock(&self.index).by_identity(&path, &ident, &fp, !job.origin.is_explicit())
-        {
-            // Asked for explicitly and the copy was deleted since: make it again. Forcing also
-            // overrides an earlier "skipped" record (for example one made because of the name).
-            let output_gone = e.status == "compressed"
-                && e.out.as_deref().is_some_and(|o| !Path::new(o).exists());
-            let forced_over_skip = ov.force && e.status != "compressed";
-            if !forced_over_skip && (!job.origin.is_explicit() || !output_gone) {
-                return Outcome::Done(Report::with(&path, "skipped", already(e)));
-            }
+        // The index lock is released before `finish`, which takes it again.
+        let known = lock(&self.index)
+            .by_identity(&path, &ident, &fp, !job.origin.is_explicit())
+            .and_then(|e| {
+                // Asked for explicitly and the copy was deleted since: make it again. Forcing
+                // also overrides an earlier "skipped" record (for example one made because of
+                // the name).
+                let output_gone = e.status == "compressed"
+                    && e.out.as_deref().is_some_and(|o| !Path::new(o).exists());
+                let forced_over_skip = ov.force && e.status != "compressed";
+                (!forced_over_skip && (!job.origin.is_explicit() || !output_gone))
+                    .then(|| already(e))
+            });
+        if let Some(why) = known {
+            return self.finish(job, Report::with(&path, "skipped", why), None);
         }
         let dest = if is_clip {
             self.cache_dir()
