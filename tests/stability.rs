@@ -362,8 +362,42 @@ fn a_picture_over_the_megapixel_limit_is_compressed_when_added_by_hand() {
     let mut held = cfg;
     held.eligibility.limit_files = true;
     let e = Engine::new(root.join("data2"), held);
-    let r = e.run_manual(&src, &Overrides { force: true, ..Overrides::default() });
+    let r = e.run_manual(&src, &Overrides::default());
     assert_eq!(r.status, "skipped", "{r:?}");
     assert!(r.reason.clone().unwrap_or_default().contains("MP limit"), "{r:?}");
+    let _ = fs::remove_dir_all(root);
+}
+
+// ---------- "already processed" never blocks a copy or a retry ----------
+
+#[test]
+fn a_copy_of_a_processed_file_and_a_forced_retry_are_compressed_again() {
+    use mediacompact::engine::{Engine, Overrides};
+    init();
+    let root = std::env::temp_dir().join(format!("mediacompact-stab-dup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("one")).unwrap();
+    fs::create_dir_all(root.join("two")).unwrap();
+    let a = png_file(&root.join("one"));
+    let b = root.join("two").join("a.png");
+    fs::copy(&a, &b).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.eligibility.min_input_kb = 0;
+    cfg.eligibility.min_savings_kb = 0;
+    cfg.resources.cpu_defer_percent = 100;
+    cfg.effort = mediacompact::config::Effort::Eco;
+    let e = Engine::new(root.join("data"), cfg);
+    let ov = Overrides::default();
+    let first = e.run_manual(&a, &ov);
+    assert_eq!(first.status, "compressed", "{first:?}");
+    // The same file again is "already processed" ...
+    assert_eq!(e.run_manual(&a, &ov).status, "skipped");
+    // ... unless the user retries it.
+    let forced = Overrides { force: true, ..Overrides::default() };
+    assert_eq!(e.run_manual(&a, &forced).status, "compressed");
+    // The same bytes in another folder are a different file: compressed, not skipped.
+    let r = e.run_manual(&b, &ov);
+    assert_eq!(r.status, "compressed", "{:?}", r.reason);
     let _ = fs::remove_dir_all(root);
 }

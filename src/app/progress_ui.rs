@@ -203,6 +203,7 @@ const CM_REPLACE_ORIGINAL: usize = 412;
 const CM_OPEN_ORIGINAL: usize = 413;
 const CM_OPEN_COMPRESSED: usize = 414;
 const CM_COPY_DIAG: usize = 415;
+const CM_RETRY_ALL: usize = 416;
 /// "No" is the default button for destructive confirmations.
 const MB_DEFBUTTON2: u32 = 0x100;
 /// Picture extensions the manual drop area discovers inside folders by default.
@@ -1034,7 +1035,7 @@ fn update_buttons(hwnd: HWND) {
         ID_REMOVE as i32,
         !rows.is_empty(), // waiting, running (stopped first) and finished rows can all go
     );
-    ui::enable(hwnd, ID_RETRY as i32, any(|r| r.retryable()));
+    ui::enable(hwnd, ID_RETRY as i32, v.rows.iter().any(Row::retryable));
     ui::enable(
         hwnd,
         ID_DELETE_ORIGINALS as i32,
@@ -1054,6 +1055,27 @@ fn selection(hwnd: HWND) -> Vec<Selected> {
     let v = VIEW.lock().unwrap_or_else(|e| e.into_inner());
     sel.iter()
         .filter_map(|&i| v.rows.get(i))
+        .map(|r| {
+            (
+                r.path.clone(),
+                r.kind,
+                r.id,
+                r.target(),
+                r.output.clone(),
+                r.source_hash.clone(),
+                r.output_hash.clone(),
+                r.verified,
+                r.diagnostic.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Every row, in the form `selection` returns.
+fn all_rows(_hwnd: HWND) -> Vec<Selected> {
+    let v = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+    v.rows
+        .iter()
         .map(|r| {
             (
                 r.path.clone(),
@@ -1137,19 +1159,19 @@ fn remove(hwnd: HWND) {
     refresh_if_open();
 }
 
-fn retry(hwnd: HWND) {
+fn retry(hwnd: HWND, all: bool) {
     let app = super::app();
-    let sel = selection(hwnd);
-    let rows: Vec<&Selected> = sel
-        .iter()
-        .filter(|s| matches!(s.1, Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped))
-        .collect();
+    let mut sel = selection(hwnd);
+    let can = |s: &Selected| matches!(s.1, Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped);
+    // Nothing selected (or nothing retryable in the selection): retry every row that can be.
+    if all || !sel.iter().any(can) {
+        sel = all_rows(hwnd);
+    }
+    let rows: Vec<&Selected> = sel.iter().filter(|s| can(s)).collect();
     let ids: Vec<u64> = rows.iter().map(|s| s.2).collect();
-    // A skipped file ("already processed") only runs again when forced.
-    let paths: Vec<(PathBuf, bool)> = rows
-        .iter()
-        .map(|s| (s.0.clone(), s.1 == Kind::Skipped))
-        .collect();
+    // Retrying is the user's decision for these files: skipped ("already processed") ones, ones
+    // over a limit and ones held back for RAM all run anyway, without changing any setting.
+    let paths: Vec<(PathBuf, bool)> = rows.iter().map(|s| (s.0.clone(), true)).collect();
     app.retry(&ids, &paths);
     refresh_if_open();
 }
@@ -1343,6 +1365,12 @@ fn context_menu(hwnd: HWND, at: POINT) {
     let retry = sel
         .iter()
         .any(|s| matches!(s.1, Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped));
+    let has_retryable_row = VIEW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .rows
+        .iter()
+        .any(Row::retryable);
     let has_output = sel
         .iter()
         .any(|s| s.4.as_ref().is_some_and(|o| o.exists()));
@@ -1382,6 +1410,11 @@ fn context_menu(hwnd: HWND, at: POINT) {
             retry,
             CM_RETRY,
             if only_stopped { "Start again" } else { "Retry" },
+        );
+        add(
+            has_retryable_row,
+            CM_RETRY_ALL,
+            "Retry all (skipped, failed and stopped)",
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(can_manage, CM_DELETE_ORIGINAL, "Delete original (Recycle Bin)");
@@ -1476,7 +1509,8 @@ fn command(hwnd: HWND, id: usize, code: usize) {
         ID_RUN_NEXT | CM_RUN_NEXT => run_next(hwnd, false),
         CM_RUN_LAST => run_next(hwnd, true),
         ID_REMOVE | CM_REMOVE => remove(hwnd),
-        ID_RETRY | CM_RETRY => retry(hwnd),
+        ID_RETRY | CM_RETRY => retry(hwnd, false),
+        CM_RETRY_ALL => retry(hwnd, true),
         CM_STOP => stop_selected(hwnd),
         ID_CLEAR => {
             app.progress.clear_finished(None);

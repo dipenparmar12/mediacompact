@@ -27,7 +27,9 @@ pub struct Overrides {
     pub effort: Option<Effort>,
     pub out_dir: Option<PathBuf>,
     pub dry_run: bool,
-    /// Also process files whose name already says "compressed".
+    /// Run anyway, for this file only: also files whose name already says "compressed", files
+    /// already processed, files over the size or picture-size limits (whatever the global setting
+    /// says), and when the computer is busy or low on RAM.
     pub force: bool,
     /// Quality to give up in reduced-quality mode (1-90).
     pub reduction: Option<u32>,
@@ -301,8 +303,10 @@ impl Engine {
         let mut cfg = rule
             .as_ref()
             .map_or_else(|| (*base).clone(), |r| r.apply(&base));
-        if rule.is_none() && !matches!(job.origin, Origin::Clipboard { .. }) {
-            cfg = cfg.for_files(); // a rule's own limits (if any) were kept by `apply`
+        if !matches!(job.origin, Origin::Clipboard { .. }) && (rule.is_none() || ov.force) {
+            // A rule's own limits (if any) were kept by `apply`; a forced run lifts them too.
+            cfg.eligibility.limit_files &= !ov.force;
+            cfg = cfg.for_files();
         }
         cfg.format = ov.format.unwrap_or(cfg.format);
         cfg.mode = ov.mode.unwrap_or(cfg.mode);
@@ -401,12 +405,10 @@ impl Engine {
             .by_identity(&path, &ident, &fp, !job.origin.is_explicit())
             .and_then(|e| {
                 // Asked for explicitly and the copy was deleted since: make it again. Forcing
-                // also overrides an earlier "skipped" record (for example one made because of
-                // the name).
+                // (a retry) overrides any earlier record, skipped or compressed.
                 let output_gone = e.status == "compressed"
                     && e.out.as_deref().is_some_and(|o| !Path::new(o).exists());
-                let forced_over_skip = ov.force && e.status != "compressed";
-                (!forced_over_skip && (!job.origin.is_explicit() || !output_gone))
+                (!ov.force && (!job.origin.is_explicit() || !output_gone))
                     .then(|| already(e))
             });
         if let Some(why) = known {
@@ -421,7 +423,12 @@ impl Engine {
         // Resource governor, at the job boundary.
         let need_mb = meta.len().saturating_mul(2) / (1024 * 1024) + 1;
         let snapshot = resources::snapshot(&dest);
-        match resources::decide(&cfg, &snapshot, need_mb) {
+        let decision = match resources::decide(&cfg, &snapshot, need_mb) {
+            // The user chose to run this one now: a busy or low-RAM computer does not hold it back.
+            Decision::Defer(_) if ov.force => Decision::Go { eco: false },
+            d => d,
+        };
+        match decision {
             Decision::Go { eco } => {
                 *lock(&self.suspended) = None;
                 if eco {
@@ -469,15 +476,17 @@ impl Engine {
         };
         let (own, dup) = {
             let idx = lock(&self.index);
-            // The same bytes were processed before, but an explicit request may redo it when the
-            // copy is gone.
+            // The same bytes were processed before. A forced run, or a file the user added from
+            // another place (a copy), is compressed anyway; so is one whose copy is gone.
             let redo = |e: &&Entry| {
-                job.origin.is_explicit()
-                    && e.status == "compressed"
-                    && e.out.as_deref().is_some_and(|o| !Path::new(o).exists())
+                ov.force
+                    || (job.origin.is_explicit()
+                        && (!crate::queue::same_path(Path::new(&e.src), &path)
+                            || (e.status == "compressed"
+                                && e.out.as_deref().is_some_and(|o| !Path::new(o).exists()))))
             };
             (
-                idx.is_own_output(&hash),
+                idx.is_own_output(&hash) && !ov.force,
                 idx.by_hash(&hash, &fp).filter(|e| !redo(e)).cloned(),
             )
         };

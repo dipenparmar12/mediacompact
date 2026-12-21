@@ -113,10 +113,13 @@ fn second_run_dedups_by_identity_and_content_and_own_outputs_are_never_reprocess
         ("skipped", true)
     );
 
-    // The same screenshot arriving under another name (e.g. clipboard vs disk) is recognized by content.
+    // A copy the user adds under another name is a file of its own: compressed too.
     let copy = root.join("in").join("copy-of-shot.png");
     fs::write(&copy, &bytes).unwrap();
-    assert_eq!(e.run_manual(&copy, &Overrides::default()).status, "skipped");
+    assert_eq!(
+        e.run_manual(&copy, &Overrides::default()).status,
+        "compressed"
+    );
 
     // Our own output, even renamed, is recognized by its hash and never re-compressed.
     let renamed = root.join("in").join("renamed.png");
@@ -138,12 +141,8 @@ fn second_run_dedups_by_identity_and_content_and_own_outputs_are_never_reprocess
                 .contains("_compressed")
         })
         .count();
-    assert_eq!(outputs, 1);
-    let s = e.stats();
-    assert_eq!(
-        (s.compressed, s.original_bytes, s.output_bytes),
-        (1, bytes.len() as u64, fs::metadata(&out).unwrap().len())
-    );
+    assert_eq!(outputs, 2, "one per file, never a duplicate of the same file");
+    assert_eq!(e.stats().compressed, 2);
     let _ = fs::remove_dir_all(root);
 }
 

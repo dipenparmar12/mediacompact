@@ -143,3 +143,7 @@ A rule's output folder is never watched or re-processed. Name clashes become `na
   ]
 }
 ```
+
+## Retrying and "already processed"
+
+A file you add by hand (drop, Add files, Compress Files) is compressed even when the same bytes were processed before from another folder (a copy). The same file in the same place is skipped as "already processed". **Retry** in the progress window runs the selected rows again, or every skipped, failed or stopped row when nothing is selected (also *Retry all* in the right-click menu). A retry is the user's choice for those files only: it ignores the "already processed" record, the size and picture-size limits (whatever `limit_files` says) and a busy or low-RAM computer, without changing any setting. Retry from the command line: `mediacompact compress --force`.
