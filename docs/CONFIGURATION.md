@@ -74,7 +74,9 @@ An online result is used only if it decodes, has the same size and stays above t
 | `min_free_disk_mb` | `500` | below this on the destination drive, stop (2 x input is added as headroom) |
 | `cpu_defer_percent` | `85` | new jobs wait while system CPU is above this |
 | `worker_cpu_percent` | `100` | hard CPU cap per worker; `100` means no cap |
-| `timeout_seconds` | `30` | worker is killed after this (plus 5 s grace) |
+| `timeout_seconds` | `120` | base worker time limit. The effective limit is adjusted for file size (8 MB and up: 1.5x; 20 MB and up: 2x), effort (Fast: 0.75x; Maximum: 1.5x) and reduced-quality mode (1.5x), capped at 3600 s. A timed-out worker is killed after this plus 5 s |
+| `cancel_grace_ms` | `3000` | time a stopped worker gets to finish cooperatively before it and its child processes are terminated |
+| `temp_cleanup` | `true` | remove incomplete output and temporary files after a stop or timeout |
 | `battery_saver` | `"eco"` | `eco` \| `pause`: what to do while Windows battery saver is on |
 | `pause_on_battery` | `false` | |
 

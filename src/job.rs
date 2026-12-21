@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 pub struct JobOptions<'a> {
     pub cfg: &'a Config,
@@ -47,6 +47,18 @@ pub struct Report {
     /// True when the optional online service produced the result.
     #[serde(default)]
     pub external: bool,
+    /// Compression engine used (for diagnostics).
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// Compression profile/effort used (for diagnostics).
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Total time spent on this job in milliseconds.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// Time from the stop request until the worker process ended, in milliseconds.
+    #[serde(default)]
+    pub cancel_ms: Option<u64>,
 }
 
 impl Report {
@@ -69,6 +81,10 @@ impl Report {
             psnr: None,
             lossy: false,
             external: false,
+            engine: None,
+            effort: None,
+            duration_ms: None,
+            cancel_ms: None,
         }
     }
 
@@ -77,6 +93,46 @@ impl Report {
         r.status = status.into();
         r.reason = Some(reason.into());
         r
+    }
+
+    /// Task details for copying, with timings, engine, profile and result.
+    pub fn diagnostic_text(&self) -> String {
+        let mut lines = vec![
+            format!("File: {}", self.source),
+            format!("Status: {}", self.status),
+        ];
+        if let Some(out) = &self.output {
+            lines.push(format!("Output: {out}"));
+        }
+        if let Some(fmt) = &self.format {
+            lines.push(format!("Format: {fmt}"));
+        }
+        if let (Some(w), Some(h)) = (self.width, self.height) {
+            lines.push(format!("Dimensions: {w} x {h}"));
+        }
+        if let Some(engine) = &self.engine {
+            lines.push(format!("Engine: {engine}"));
+        }
+        if let Some(effort) = &self.effort {
+            lines.push(format!("Profile: {effort}"));
+        }
+        if let (Some(a), Some(b)) = (self.original_bytes, self.output_bytes) {
+            lines.push(format!("Size: {a} -> {b} bytes"));
+        } else if let Some(a) = self.original_bytes {
+            lines.push(format!("Original size: {a} bytes"));
+        }
+        if let Some(ms) = self.duration_ms {
+            lines.push(format!("Duration: {ms} ms"));
+        }
+        if let Some(ms) = self.cancel_ms {
+            lines.push(format!("Stop took: {ms} ms"));
+        }
+        if let Some(reason) = &self.reason
+            && !reason.is_empty()
+        {
+            lines.push(format!("Detail: {reason}"));
+        }
+        lines.join("\n")
     }
 
     /// CLI exit code: 0 success, 1 error, 3 skipped, 4 resource deferred.
@@ -115,7 +171,31 @@ fn identity(path: &Path) -> Result<Identity, Reject> {
 }
 
 pub fn process_file(path: &Path, opts: &JobOptions) -> Report {
+    let started = Instant::now();
     let mut report = Report::new(path, opts.dry_run);
+    report.effort = Some(
+        match opts.cfg.effort {
+            crate::config::Effort::Eco => "fast",
+            crate::config::Effort::Balanced => "balanced",
+            crate::config::Effort::Adaptive => "smart",
+            crate::config::Effort::Maximum => "maximum",
+        }
+        .to_string(),
+    );
+    report.engine = Some(
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("jpg" | "jpeg") => "mozjpeg",
+            Some("webp") => "libwebp",
+            Some("bmp") => "png/libwebp",
+            _ => "oxipng",
+        }
+        .to_string(),
+    );
     match run(path, opts, &mut report) {
         Ok(()) => report.status = "compressed".into(),
         Err(reject) => {
@@ -123,11 +203,13 @@ pub fn process_file(path: &Path, opts: &JobOptions) -> Report {
                 Reject::Skipped(r) => ("skipped", r),
                 Reject::Deferred(r) => ("deferred", r),
                 Reject::Failed(r) => ("error", r),
+                Reject::Cancelled => ("cancelled", "stopped by you".into()),
             };
             report.status = status.into();
             report.reason = Some(reason);
         }
     }
+    report.duration_ms = Some(started.elapsed().as_millis() as u64);
     report
 }
 
@@ -161,9 +243,15 @@ fn run(path: &Path, opts: &JobOptions, report: &mut Report) -> Result<(), Reject
         ));
     }
     report.source_hash = Some(index::hash_bytes(&bytes));
+    if compression::is_cancelled() {
+        return Err(Reject::Cancelled);
+    }
 
     let compressed = compression::compress(&bytes, cfg)?;
     drop(bytes);
+    if compression::is_cancelled() {
+        return Err(Reject::Cancelled);
+    }
 
     // Revalidate source identity right before publication.
     if identity(path)? != before {
@@ -178,11 +266,22 @@ fn run(path: &Path, opts: &JobOptions, report: &mut Report) -> Result<(), Reject
     report.output_bytes = Some(out_len);
     report.saved_percent = Some((saved * 10.0).round() / 10.0);
     report.format = Some(compressed.format.ext().to_string());
+    report.engine = Some(
+        match compressed.format {
+            compression::OutFormat::Png => "oxipng/palette",
+            compression::OutFormat::Webp => "libwebp",
+            compression::OutFormat::Jpeg => "mozjpeg",
+        }
+        .to_string(),
+    );
     report.psnr = compressed.psnr.map(|p| (p * 10.0).round() / 10.0);
     report.lossy = compressed.lossy;
     report.external = compressed.external;
 
     if !opts.dry_run {
+        if compression::is_cancelled() {
+            return Err(Reject::Cancelled);
+        }
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())

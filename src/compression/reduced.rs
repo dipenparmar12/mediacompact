@@ -56,7 +56,11 @@ fn search_png(
         return None;
     }
     let (mut lo, mut hi, mut used) = (0usize, LADDER.len(), 1);
-    while hi - lo > 1 && used < rounds(cfg.effort) && Instant::now() < deadline {
+    while hi - lo > 1
+        && used < rounds(cfg.effort)
+        && Instant::now() < deadline
+        && !super::is_cancelled()
+    {
         let mid = (lo + hi) / 2;
         let (ix, p) = eval(LADDER[mid]);
         used += 1;
@@ -67,8 +71,12 @@ fn search_png(
         }
     }
     let png_bytes = quant::encode_png(&best).ok()?;
-    let timeout = Duration::from_secs(u64::from(cfg.resources.timeout_seconds));
-    let packed = png::optimize(&png_bytes, cfg.effort, Mode::PixelLossless, timeout).ok()?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let packed =
+        png::optimize(&png_bytes, cfg.effort, Mode::PixelLossless, remaining).ok()?;
     Some((packed, best_p))
 }
 
@@ -92,7 +100,11 @@ fn search_quality(
         return None;
     }
     let (mut lo, mut hi, mut used) = (20u8, 95u8, 1);
-    while lo < hi && used < rounds(cfg.effort) && Instant::now() < deadline {
+    while lo < hi
+        && used < rounds(cfg.effort)
+        && Instant::now() < deadline
+        && !super::is_cancelled()
+    {
         let mid = lo + (hi - lo) / 2;
         used += 1;
         match eval(mid) {
@@ -185,6 +197,9 @@ pub(super) fn compress_reduced(
     let mut cands: Vec<Cand> = Vec::new();
 
     for &fmt in formats {
+        if super::is_cancelled() {
+            return Err(Reject::Cancelled);
+        }
         let found = match fmt {
             OutFormat::Png => search_png(&rgba, w, h, target, cfg, deadline),
             OutFormat::Jpeg => {
@@ -222,6 +237,9 @@ pub(super) fn compress_reduced(
         }
     }
 
+    if super::is_cancelled() {
+        return Err(Reject::Cancelled);
+    }
     let ex = &cfg.external;
     if ex.enabled && ex.consent {
         let local_saving = cands

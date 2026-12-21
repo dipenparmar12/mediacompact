@@ -1140,7 +1140,7 @@ fn first_run_wizard_asks_three_questions_and_writes_the_answers() {
         0,
         "screenshots folder was declined"
     );
-    assert_eq!(cfg["effort"], "eco");
+    assert_eq!(cfg["effort"], "balanced");
 }
 
 #[test]

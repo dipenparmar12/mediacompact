@@ -393,6 +393,10 @@ pub struct Resources {
     pub min_free_ram_mb: u32,
     pub min_free_disk_mb: u32,
     pub timeout_seconds: u32,
+    /// How long a worker may keep working after a stop request before it is terminated.
+    pub cancel_grace_ms: u32,
+    /// Remove incomplete output files left by a stopped or timed-out worker.
+    pub temp_cleanup: bool,
     /// Below this much free RAM processing is suspended (below `min_free_ram_mb` it is deferred).
     pub suspend_free_ram_mb: u32,
     /// New jobs wait while system CPU is above this percentage.
@@ -719,7 +723,7 @@ impl Default for ContextMenu {
             profile_mode: Mode::StrictLossless,
             profile_reduction_percent: 10,
             profile_format: Format::SmallestCompatible,
-            profile_effort: Effort::Eco,
+            profile_effort: Effort::Balanced,
             profile_output: String::new(),
         }
     }
@@ -770,12 +774,14 @@ impl Default for Clipboard {
 impl Default for Resources {
     fn default() -> Self {
         Self {
-            workers: 1,
+            workers: 2,
             queue_limit: 32,
             memory_mb: 128,
             min_free_ram_mb: 512,
             min_free_disk_mb: 500,
-            timeout_seconds: 30,
+            timeout_seconds: 120,
+            cancel_grace_ms: 3000,
+            temp_cleanup: true,
             suspend_free_ram_mb: 256,
             cpu_defer_percent: 85,
             worker_cpu_percent: 100,
@@ -823,7 +829,7 @@ impl Default for Config {
         Self {
             schema_version: SCHEMA_VERSION,
             startup: false,
-            effort: Effort::Eco,
+            effort: Effort::Balanced,
             mode: Mode::StrictLossless,
             format: Format::SmallestCompatible,
             suffix: "_compressed".into(),
@@ -911,6 +917,29 @@ pub fn render_template(
 }
 
 impl Config {
+    /// Effective worker timeout: larger files, reductions and Maximum take longer; Fast is
+    /// shorter. The result stays within 1 to 3600 seconds.
+    pub fn effective_timeout_seconds(&self, path: &Path) -> u32 {
+        let base = u64::from(self.resources.timeout_seconds.max(1));
+        let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let mb = bytes / (1024 * 1024);
+        let mut t = base;
+        if mb >= 20 {
+            t = t.saturating_mul(2);
+        } else if mb >= 8 {
+            t = t.saturating_mul(3) / 2;
+        }
+        t = match self.effort {
+            Effort::Eco => t.saturating_mul(3) / 4,
+            Effort::Maximum => t.saturating_mul(3) / 2,
+            Effort::Balanced | Effort::Adaptive => t,
+        };
+        if self.mode == Mode::Reduced {
+            t = t.saturating_mul(3) / 2;
+        }
+        t.clamp(1, 3600) as u32
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(format!(
@@ -938,6 +967,7 @@ impl Config {
             10_000_000,
         )?;
         in_range("resources.timeout_seconds", r.timeout_seconds, 1, 3600)?;
+        in_range("resources.cancel_grace_ms", r.cancel_grace_ms, 0, 30_000)?;
         in_range("resources.cpu_defer_percent", r.cpu_defer_percent, 10, 100)?;
         in_range("resources.worker_cpu_percent", r.worker_cpu_percent, 5, 100)?;
         let e = &self.eligibility;

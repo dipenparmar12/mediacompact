@@ -9,12 +9,14 @@ use crate::job::{self, JobOptions, Report};
 use crate::storage::output;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
@@ -24,7 +26,8 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    CreateEventW, OpenEventW, OpenProcess, PROCESS_TERMINATE, SetEvent, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 
 pub const WORKER_ARG: &str = "__worker";
@@ -35,6 +38,16 @@ const WORKER_OVERHEAD_MB: usize = 48;
 /// Time allowed on top of the compression timeout for decoding, verification and writing.
 const GRACE: Duration = Duration::from_secs(5);
 const MAX_REPLY: u64 = 1024 * 1024;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const WAIT_OBJECT_0: u32 = 0;
+static NEXT_EVENT: AtomicU64 = AtomicU64::new(0);
+
+fn wide(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Request {
@@ -91,6 +104,28 @@ pub fn worker_main() -> u8 {
         };
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
+    // Cooperative stop: the host signals a named event; this thread turns it into a flag the
+    // compression stages check between steps. The host kills the process if it takes too long.
+    if let Ok(name) = std::env::var("MEDIACOMPACT_CANCEL_EVENT") {
+        let wname = wide(&name);
+        // SAFETY: NUL-terminated name; the handle is closed when the monitor ends.
+        let event = unsafe { OpenEventW(SYNCHRONIZE, 0, wname.as_ptr()) };
+        if !event.is_null() {
+            let raw = event as isize;
+            std::thread::spawn(move || {
+                let event = raw as HANDLE;
+                loop {
+                    // SAFETY: valid event handle, 100 ms poll so the process can exit normally.
+                    if unsafe { WaitForSingleObject(event, 100) } == WAIT_OBJECT_0 {
+                        crate::compression::request_cancel();
+                        break;
+                    }
+                }
+                // SAFETY: owned handle.
+                unsafe { CloseHandle(event) };
+            });
+        }
+    }
     #[cfg(debug_assertions)]
     inject_fault();
     let mut input = String::new();
@@ -101,9 +136,14 @@ pub fn worker_main() -> u8 {
     {
         return 2;
     }
-    let Ok(req) = serde_json::from_str::<Request>(&input) else {
+    let Ok(mut req) = serde_json::from_str::<Request>(&input) else {
         return 2;
     };
+    if let Ok(t) = std::env::var("MEDIACOMPACT_TIMEOUT_SECONDS")
+        && let Ok(v) = t.parse::<u32>()
+    {
+        req.cfg.resources.timeout_seconds = v.clamp(1, 3600);
+    }
     let report = job::process_file(
         &req.path,
         &JobOptions {
@@ -122,6 +162,34 @@ struct Live {
     pid: u32,
     dir: PathBuf,
     path: PathBuf,
+    job: isize,
+    cancel_event: isize,
+    cleanup: bool,
+}
+
+fn terminate_process(pid: u32) {
+    // Terminate the worker process directly too, in case assigning it to the Job Object failed.
+    // SAFETY: OpenProcess returns a fresh handle or null; the handle is closed below.
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !h.is_null() {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+}
+
+fn terminate_now(l: &Live) {
+    // SAFETY: handles were created for this worker and are still valid here.
+    unsafe {
+        if l.job != 0 {
+            TerminateJobObject(l.job as HANDLE, 1);
+        }
+    }
+    terminate_process(l.pid);
+    if l.cleanup {
+        output::remove_orphan_temps(&l.dir, l.pid);
+    }
 }
 
 /// Windows paths differ only by case: "C:\\Temp\\A.png" and "c:\\temp\\a.png" are one file.
@@ -141,15 +209,20 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Terminates every running worker and removes their half-written temp files.
+    /// Stops every running worker immediately at exit and removes their half-written temp files.
     pub fn cancel_all(&self) {
         let live = std::mem::take(&mut *self.live.lock().unwrap_or_else(|e| e.into_inner()));
-        self.stop(live);
+        let mut cancelled = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
+        for l in live {
+            cancelled.push(l.pid);
+            terminate_now(&l);
+        }
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
-    /// Terminates the worker compressing `path`, if any. Returns whether one was running.
-    /// When no worker is registered yet, the stop is remembered for the next start of `path`.
+    /// Asks the worker compressing `path` to stop, if any. Returns whether one was running.
+    /// The worker gets its cooperative grace period in `run`, then is terminated. When no
+    /// worker is registered yet, the stop is remembered for the next start of `path`.
     pub fn cancel(&self, path: &std::path::Path) -> bool {
         let stopped: Vec<Live> = {
             let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -202,17 +275,14 @@ impl Registry {
         let mut cancelled = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
         for l in live {
             cancelled.push(l.pid);
-            // Terminate the worker process directly. This works even if assigning it to the
-            // Job Object failed, so Stop cannot depend on the job handle alone.
-            // SAFETY: OpenProcess returns a fresh handle or null; the handle is closed below.
-            unsafe {
-                let h = OpenProcess(PROCESS_TERMINATE, 0, l.pid);
-                if !h.is_null() {
-                    TerminateProcess(h, 1);
-                    CloseHandle(h);
-                }
+            if l.cancel_event != 0 {
+                // Ask the worker to stop between processing steps; `run` enforces the grace
+                // time and kills it (and its job) if it does not finish in time.
+                // SAFETY: event handle is owned by this worker run.
+                unsafe { SetEvent(l.cancel_event as HANDLE) };
+            } else {
+                terminate_now(&l);
             }
-            output::remove_orphan_temps(&l.dir, l.pid);
         }
     }
 
@@ -267,10 +337,17 @@ fn make_job(cfg: &Config) -> Option<HANDLE> {
 
 /// Runs one job in an isolated worker. Always returns a report; failures become `error` reports.
 pub fn run(req: &Request, registry: &Registry) -> Report {
-    let fail = |msg: String| Report::with(&req.path, "error", msg);
+    let started = Instant::now();
+    let cleanup = req.cfg.resources.temp_cleanup;
+    let with_time = |mut r: Report| {
+        r.duration_ms = Some(started.elapsed().as_millis() as u64);
+        r.effort = Some(effort_name(req.cfg.effort).to_string());
+        r
+    };
+    let fail = |msg: String| with_time(Report::with(&req.path, "error", msg));
     // A stop asked for before this run started ends it without launching a worker.
     if registry.take_pending(&req.path) {
-        return Report::with(&req.path, "cancelled", "stopped by you");
+        return with_time(Report::with(&req.path, "cancelled", "stopped by you"));
     }
     let Some(exe) = worker_exe() else {
         return fail("cannot locate own executable".into());
@@ -278,8 +355,24 @@ pub fn run(req: &Request, registry: &Registry) -> Report {
     let Some(job) = make_job(&req.cfg) else {
         return fail("cannot create job object".into());
     };
+    let event_name = format!(
+        "Local\\MediaCompactCancel-{}-{}",
+        std::process::id(),
+        NEXT_EVENT.fetch_add(1, Ordering::Relaxed)
+    );
+    let event_wide = wide(&event_name);
+    // SAFETY: creates an owned manual-reset event; closed on every path below.
+    let cancel_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, event_wide.as_ptr()) };
+    if cancel_event.is_null() {
+        // SAFETY: job handle created above.
+        unsafe { CloseHandle(job) };
+        return fail("cannot create cancel event".into());
+    }
+    let timeout_s = req.cfg.effective_timeout_seconds(&req.path);
     let mut child = match Command::new(exe)
         .arg(WORKER_ARG)
+        .env("MEDIACOMPACT_CANCEL_EVENT", &event_name)
+        .env("MEDIACOMPACT_TIMEOUT_SECONDS", timeout_s.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -288,8 +381,11 @@ pub fn run(req: &Request, registry: &Registry) -> Report {
     {
         Ok(c) => c,
         Err(e) => {
-            // SAFETY: handle created above.
-            unsafe { CloseHandle(job) };
+            // SAFETY: handles created above.
+            unsafe {
+                CloseHandle(cancel_event);
+                CloseHandle(job);
+            }
             return fail(format!("cannot start worker: {e}"));
         }
     };
@@ -306,15 +402,26 @@ pub fn run(req: &Request, registry: &Registry) -> Report {
         pid,
         dir: work_dir.clone(),
         path: req.path.clone(),
+        job: job as isize,
+        cancel_event: cancel_event as isize,
+        cleanup,
     }) {
         // A stop arrived during start-up: end the just-started worker and report cancelled.
+        // SAFETY: job handle is valid; terminating it kills the worker and any children.
+        unsafe { TerminateJobObject(job, 1) };
         let _ = child.kill();
         let _ = child.wait();
         registry.remove(pid);
-        // SAFETY: job is valid; closing it also kills anything left in the job.
-        unsafe { CloseHandle(job) };
-        output::remove_orphan_temps(&work_dir, pid);
-        return Report::with(&req.path, "cancelled", "stopped by you");
+        registry.take_cancelled(pid);
+        // SAFETY: handles created above.
+        unsafe {
+            CloseHandle(job);
+            CloseHandle(cancel_event);
+        }
+        if cleanup {
+            output::remove_orphan_temps(&work_dir, pid);
+        }
+        return with_time(Report::with(&req.path, "cancelled", "stopped by you"));
     }
 
     if let Some(mut stdin) = child.stdin.take() {
@@ -330,42 +437,83 @@ pub fn run(req: &Request, registry: &Registry) -> Report {
         buf
     });
 
-    let limit = Duration::from_secs(u64::from(req.cfg.resources.timeout_seconds)) + GRACE;
-    // SAFETY: waiting on a live process handle without busy-looping.
-    let waited = unsafe { WaitForSingleObject(handle, limit.as_millis() as u32) };
-    let timed_out = waited == WAIT_TIMEOUT;
-    if timed_out {
-        // SAFETY: job handle is valid; this kills the worker and any children.
+    let limit = Duration::from_secs(u64::from(timeout_s)) + GRACE;
+    let grace_ms = req.cfg.resources.cancel_grace_ms.min(30_000);
+    let wait_ms = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+    let handles = [handle, cancel_event];
+    // SAFETY: waiting on a live process handle and our own event without busy-looping.
+    let waited = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
+    let mut timed_out = false;
+    let mut cancel_requested = false;
+    let mut cancel_started = None;
+    if waited == WAIT_OBJECT_0 + 1 {
+        cancel_requested = true;
+        cancel_started = Some(Instant::now());
+        // Graceful window: the worker checks the event between processing steps.
+        // SAFETY: plain wait on the process handle.
+        if unsafe { WaitForSingleObject(handle, grace_ms) } == WAIT_TIMEOUT {
+            // SAFETY: job and process handles are valid; this kills the worker and children.
+            unsafe { TerminateJobObject(job, 1) };
+            let _ = child.kill();
+        }
+    } else if waited == WAIT_TIMEOUT {
+        timed_out = true;
+        // SAFETY: job and process handles are valid; this kills the worker and children.
         unsafe { TerminateJobObject(job, 1) };
-        // Also terminate the process directly in case assigning it to the job failed.
         let _ = child.kill();
     }
     let status = child.wait();
-    let reply = reader.join().unwrap_or_default();
     registry.remove(pid);
+    // Close the job before joining the reader: this kills any child process still holding the
+    // output pipe, so the read cannot wait forever on an orphan.
     // SAFETY: closing the job also kills anything left (KILL_ON_JOB_CLOSE).
-    unsafe { CloseHandle(job) };
-    if registry.take_cancelled(pid) {
-        output::remove_orphan_temps(&work_dir, pid);
-        return Report::with(&req.path, "cancelled", "stopped by you");
+    unsafe {
+        CloseHandle(job);
+        CloseHandle(cancel_event);
+    }
+    let reply = reader.join().unwrap_or_default();
+    let cancelled = registry.take_cancelled(pid) || cancel_requested;
+    if cancelled {
+        if cleanup {
+            output::remove_orphan_temps(&work_dir, pid);
+        }
+        let mut r = Report::with(&req.path, "cancelled", "stopped by you");
+        r.cancel_ms = cancel_started.map(|t| t.elapsed().as_millis() as u64);
+        return with_time(r);
     }
 
     if timed_out {
-        output::remove_orphan_temps(&work_dir, pid);
-        return fail(format!(
-            "timed out after {} s",
-            req.cfg.resources.timeout_seconds
-        ));
+        if cleanup {
+            output::remove_orphan_temps(&work_dir, pid);
+        }
+        let mut r = Report::with(
+            &req.path,
+            "timed_out",
+            format!("timed out after {timeout_s} s"),
+        );
+        r.engine = Some("worker".into());
+        return with_time(r);
     }
     match (serde_json::from_str::<Report>(&reply), status) {
-        (Ok(report), _) => report,
+        (Ok(report), _) => with_time(report),
         (Err(_), Ok(s)) => {
-            output::remove_orphan_temps(&work_dir, pid);
+            if cleanup {
+                output::remove_orphan_temps(&work_dir, pid);
+            }
             fail(format!(
                 "worker ended without a result (exit code {:?}); it may have exceeded the memory limit",
                 s.code()
             ))
         }
         (Err(_), Err(e)) => fail(format!("worker failed: {e}")),
+    }
+}
+
+fn effort_name(e: crate::config::Effort) -> &'static str {
+    match e {
+        crate::config::Effort::Eco => "fast",
+        crate::config::Effort::Balanced => "balanced",
+        crate::config::Effort::Adaptive => "smart",
+        crate::config::Effort::Maximum => "maximum",
     }
 }

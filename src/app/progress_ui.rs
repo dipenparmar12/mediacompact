@@ -94,6 +94,7 @@ enum Kind {
     Unchanged,
     Skipped,
     Failed,
+    TimedOut,
     Stopped,
 }
 
@@ -115,9 +116,12 @@ struct Row {
     source_hash: Option<String>,
     output_hash: Option<String>,
     verified: bool,
+    /// Diagnosis text for Copy task details.
+    diagnostic: String,
 }
 
-/// One selected row: (source, kind, id, open target, output, source hash, output hash, verified).
+/// One selected row: (source, kind, id, open target, output, source hash, output hash, verified,
+/// diagnostics).
 type Selected = (
     PathBuf,
     Kind,
@@ -127,12 +131,16 @@ type Selected = (
     Option<String>,
     Option<String>,
     bool,
+    String,
 );
 
 impl Row {
     /// Worth running again: it did not produce a result for a reason that may pass.
     fn retryable(&self) -> bool {
-        matches!(self.kind, Kind::Failed | Kind::Stopped | Kind::Skipped)
+        matches!(
+            self.kind,
+            Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped
+        )
     }
 
     /// The file Open and Show in folder use: the smaller copy when there is one.
@@ -194,6 +202,7 @@ const CM_DELETE_ORIGINAL: usize = 411;
 const CM_REPLACE_ORIGINAL: usize = 412;
 const CM_OPEN_ORIGINAL: usize = 413;
 const CM_OPEN_COMPRESSED: usize = 414;
+const CM_COPY_DIAG: usize = 415;
 /// "No" is the default button for destructive confirmations.
 const MB_DEFBUTTON2: u32 = 0x100;
 /// Picture extensions the manual drop area discovers inside folders by default.
@@ -612,7 +621,7 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
                 }
                 (
                     Kind::Smaller,
-                    "Smaller".into(),
+                    "Completed".into(),
                     text,
                     output.clone(),
                     source_hash.clone(),
@@ -641,6 +650,15 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
             Outcome::Failed(r) => (
                 Kind::Failed,
                 "Failed".into(),
+                sentence(r),
+                None,
+                None,
+                None,
+                false,
+            ),
+            Outcome::TimedOut(r) => (
+                Kind::TimedOut,
+                "Timed out".into(),
                 sentence(r),
                 None,
                 None,
@@ -680,13 +698,19 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
         path: it.path.clone(),
         kind,
         cols: [name, status, result, folder],
-        frac: progress::estimate(it, all),
+        // Engines do not report real percentages: draw an indeterminate bar with elapsed time.
+        frac: if it.is_running() {
+            0.0
+        } else {
+            progress::estimate(it, all)
+        },
         output,
         paused,
         stopping: it.stop_requested,
         source_hash,
         output_hash,
         verified,
+        diagnostic: it.diagnostic.clone(),
     }
 }
 
@@ -694,7 +718,7 @@ fn shown(kind: Kind, filter: usize) -> bool {
     match filter {
         1 => matches!(kind, Kind::Staged | Kind::Waiting | Kind::Running),
         2 => !matches!(kind, Kind::Staged | Kind::Waiting | Kind::Running),
-        3 => matches!(kind, Kind::Failed | Kind::Stopped),
+        3 => matches!(kind, Kind::Failed | Kind::TimedOut | Kind::Stopped),
         _ => true,
     }
 }
@@ -724,6 +748,7 @@ fn staged_row(s: &Staged) -> Row {
         source_hash: None,
         output_hash: None,
         verified: false,
+        diagnostic: String::new(),
     }
 }
 
@@ -928,6 +953,9 @@ fn update_texts(hwnd: HWND, app: &App, snap: &progress::Snapshot) {
         if t.skipped > 0 {
             parts.push(format!("{} skipped", t.skipped));
         }
+        if t.timed_out > 0 {
+            parts.push(format!("{} timed out", t.timed_out));
+        }
         if t.cancelled > 0 {
             parts.push(format!("{} stopped", t.cancelled));
         }
@@ -1036,6 +1064,7 @@ fn selection(hwnd: HWND) -> Vec<Selected> {
                 r.source_hash.clone(),
                 r.output_hash.clone(),
                 r.verified,
+                r.diagnostic.clone(),
             )
         })
         .collect()
@@ -1088,7 +1117,12 @@ fn remove(hwnd: HWND) {
     }
     let done: Vec<u64> = sel
         .iter()
-        .filter(|s| matches!(s.1, Kind::Smaller | Kind::Unchanged | Kind::Skipped | Kind::Failed | Kind::Stopped))
+        .filter(|s| {
+            matches!(
+                s.1,
+                Kind::Smaller | Kind::Unchanged | Kind::Skipped | Kind::Failed | Kind::TimedOut | Kind::Stopped
+            )
+        })
         .map(|s| s.2)
         .collect();
     if !waiting.is_empty() {
@@ -1108,7 +1142,7 @@ fn retry(hwnd: HWND) {
     let sel = selection(hwnd);
     let rows: Vec<&Selected> = sel
         .iter()
-        .filter(|s| matches!(s.1, Kind::Failed | Kind::Stopped | Kind::Skipped))
+        .filter(|s| matches!(s.1, Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped))
         .collect();
     let ids: Vec<u64> = rows.iter().map(|s| s.2).collect();
     let paths: Vec<PathBuf> = rows.iter().map(|s| s.0.clone()).collect();
@@ -1161,6 +1195,27 @@ fn copy_paths(hwnd: HWND) {
         .map(|s| s.3.display().to_string())
         .collect();
     if !text.is_empty() && clipboard::put_text(app, &text.join("\r\n")).is_err() {
+        win::info(
+            hwnd,
+            "Could not use the clipboard. Try again.",
+            "MediaCompact",
+        );
+    }
+}
+
+fn copy_diagnostics(hwnd: HWND) {
+    let app = super::app();
+    let text: Vec<String> = selection(hwnd)
+        .iter()
+        .map(|s| {
+            if s.8.is_empty() {
+                format!("File: {}", s.0.display())
+            } else {
+                s.8.clone()
+            }
+        })
+        .collect();
+    if !text.is_empty() && clipboard::put_text(app, &text.join("\r\n\r\n")).is_err() {
         win::info(
             hwnd,
             "Could not use the clipboard. Try again.",
@@ -1276,7 +1331,7 @@ fn context_menu(hwnd: HWND, at: POINT) {
     let has = |k: Kind| sel.iter().any(|s| s.1 == k);
     let retry = sel
         .iter()
-        .any(|s| matches!(s.1, Kind::Failed | Kind::Stopped | Kind::Skipped));
+        .any(|s| matches!(s.1, Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped));
     let has_output = sel
         .iter()
         .any(|s| s.4.as_ref().is_some_and(|o| o.exists()));
@@ -1310,6 +1365,7 @@ fn context_menu(hwnd: HWND, at: POINT) {
         add(can_manage, CM_REPLACE_ORIGINAL, "Replace original with compressed");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(!sel.is_empty(), CM_COPY, "Copy path");
+        add(!sel.is_empty(), CM_COPY_DIAG, "Copy task details");
         add(true, CM_SELECT_ALL, "Select all\tCtrl+A");
         let id = TrackPopupMenu(
             menu,
@@ -1453,6 +1509,7 @@ fn command(hwnd: HWND, id: usize, code: usize) {
             }
         }
         CM_COPY => copy_paths(hwnd),
+        CM_COPY_DIAG => copy_diagnostics(hwnd),
         CM_SELECT_ALL => select_all(hwnd),
         x if x == ID_FILTER as usize && code == CBN_SELCHANGE => refresh_if_open(),
         _ => {}
@@ -1493,7 +1550,7 @@ fn custom_draw(list: HWND, cd: &mut NMLVCUSTOMDRAW) -> LRESULT {
                 cd.clrText = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
                 return CDRF_NEWFONT;
             }
-            if row.kind == Kind::Failed {
+            if matches!(row.kind, Kind::Failed | Kind::TimedOut) {
                 cd.clrText = FAIL_TEXT;
                 return CDRF_NEWFONT;
             }

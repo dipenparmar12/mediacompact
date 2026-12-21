@@ -37,6 +37,8 @@ pub enum Outcome {
     /// Not processed, for a reason that is not a fault (unsupported, excluded, too small).
     Skipped(String),
     Failed(String),
+    /// The worker did not finish within its time limit and was stopped.
+    TimedOut(String),
     /// Stopped by the user while it was running.
     Cancelled,
 }
@@ -55,6 +57,11 @@ impl Outcome {
                 verified: r.verified,
             },
             "cancelled" => Outcome::Cancelled,
+            "timed_out" => Outcome::TimedOut(if reason.is_empty() {
+                "timed out".into()
+            } else {
+                reason
+            }),
             "error" => Outcome::Failed(if reason.is_empty() {
                 "failed".into()
             } else {
@@ -67,7 +74,7 @@ impl Outcome {
     }
 
     pub fn is_problem(&self) -> bool {
-        matches!(self, Outcome::Failed(_))
+        matches!(self, Outcome::Failed(_) | Outcome::TimedOut(_))
     }
 }
 
@@ -98,6 +105,8 @@ pub struct Item {
     pub stop_requested: bool,
     /// The user removed it while it was running: its row goes once it has stopped.
     pub remove_when_done: bool,
+    /// Diagnosis text for Copy task details (empty while waiting/running).
+    pub diagnostic: String,
 }
 
 impl Item {
@@ -133,6 +142,7 @@ pub struct Totals {
     pub unchanged: usize,
     pub skipped: usize,
     pub failed: usize,
+    pub timed_out: usize,
     pub cancelled: usize,
     pub bytes_before: u64,
     pub bytes_after: u64,
@@ -274,6 +284,7 @@ impl Tracker {
                 state: State::Waiting,
                 stop_requested: false,
                 remove_when_done: false,
+                diagnostic: String::new(),
             });
         });
     }
@@ -352,6 +363,7 @@ impl Tracker {
                 Outcome::Unchanged(_) => b.unchanged += 1,
                 Outcome::Skipped(_) => b.skipped += 1,
                 Outcome::Failed(_) => b.failed += 1,
+                Outcome::TimedOut(_) => b.timed_out += 1,
                 Outcome::Cancelled => b.cancelled += 1,
             }
             if outcome.is_problem() {
@@ -360,6 +372,7 @@ impl Tracker {
             } else if !matches!(outcome, Outcome::Cancelled) {
                 s.failures_in_a_row = 0;
             }
+            item.diagnostic = report.diagnostic_text();
             item.state = State::Done { outcome, took };
             s.recent.push_back(item.clone());
             if s.recent.len() > RECENT {

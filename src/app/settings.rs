@@ -122,10 +122,10 @@ const TABS: [&str; 6] = [
 ];
 
 pub(super) const EFFORTS: [(&str, Effort); 4] = [
-    ("Fast - lightest on your PC (recommended)", Effort::Eco),
-    ("Better - smaller files, a bit slower", Effort::Balanced),
+    ("Fast - lightest on your PC", Effort::Eco),
+    ("Balanced (recommended) - smaller files", Effort::Balanced),
     ("Smart - picks a fitting speed for each picture", Effort::Adaptive),
-    ("Best - smallest files, slowest", Effort::Maximum),
+    ("Maximum - slowest, smallest files", Effort::Maximum),
 ];
 pub(super) const FORMATS: [(&str, Format); 4] = [
     (

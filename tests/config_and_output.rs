@@ -18,13 +18,13 @@ fn temp(name: &str) -> PathBuf {
 const PRD_DEFAULT_JSON: &str = r#"{
   "schema_version": 1,
   "startup": false,
-  "effort": "eco",
+  "effort": "balanced",
   "mode": "strict_lossless",
   "format": "smallest_compatible",
   "suffix": "_compressed",
   "clipboard": {"enabled": true, "mode": "preserve", "save_original": false, "cache_mb": 50, "retention_hours": 24},
   "folders": [],
-  "resources": {"workers": 1, "queue_limit": 32, "memory_mb": 128, "min_free_ram_mb": 512, "min_free_disk_mb": 500, "timeout_seconds": 30},
+  "resources": {"workers": 2, "queue_limit": 32, "memory_mb": 128, "min_free_ram_mb": 512, "min_free_disk_mb": 500, "timeout_seconds": 120},
   "eligibility": {"min_input_kb": 100, "min_savings_percent": 5, "min_savings_kb": 10, "max_input_mb": 50, "max_megapixels": 20},
   "storage": {"permanent_output_budget_mb": 250, "history_limit": 500, "history_mb": 2, "logs_mb": 2},
   "notifications": false
@@ -115,7 +115,7 @@ fn folder_rule_with_overrides_parses_and_applies() {
     );
     assert_eq!(eff.mode, Mode::PixelLossless);
     assert_eq!(eff.effort, Effort::Maximum);
-    assert_eq!(cfg.effort, Effort::Eco, "the global setting is untouched");
+    assert_eq!(cfg.effort, Effort::Balanced, "the global setting is untouched");
     assert_eq!(eff.template, "{name}.optimized.{ext}");
     assert!(rule.extension_allowed(Path::new("a.PNG")));
     assert!(
