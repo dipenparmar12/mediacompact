@@ -11,3 +11,17 @@
 Thumbs.db
 desktop.ini
 *.pdb
+
+
+# Gortex (code-graph tool for AI agents): local index/daemon state and the
+# SKILL.md files it generates per community. Regenerated on `gortex track`/sync,
+# machine-specific, never committed. Anchored paths (a bare `gortex-*` would
+# swallow a real skill that merely mentions gortex in its name at any depth).
+/.gortex/
+/.gortex.toml
+/.agents/skills/gortex-*/
+/.claude/skills/generated/gortex-*/
+.github/skills/gortex-*/
+.opencode/skills/gortex-*/
+
+**/.claude/settings.local.json
