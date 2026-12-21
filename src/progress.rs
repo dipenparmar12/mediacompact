@@ -194,6 +194,9 @@ struct Inner {
     /// The newest finished items, kept apart from the list so that clearing the list (or a new
     /// batch replacing it) leaves the tray's Recent menu alone.
     recent: std::collections::VecDeque<Item>,
+    /// Finished rows taken back for a retry whose new item has not arrived yet: they keep the
+    /// batch totals and the other results instead of starting a new batch.
+    reopened: usize,
 }
 
 const RECENT: usize = 10;
@@ -211,7 +214,7 @@ impl Inner {
     fn find_open(&mut self, path: &Path) -> Option<&mut Item> {
         self.items
             .iter_mut()
-            .find(|i| i.path == path && !i.is_done())
+            .find(|i| crate::queue::same_path(&i.path, path) && !i.is_done())
     }
 
     fn trim_finished(&mut self) {
@@ -260,7 +263,11 @@ impl Tracker {
             if s.find_open(path).is_some() {
                 return;
             }
-            if s.idle() {
+            let reopening = s.reopened > 0;
+            s.reopened = s.reopened.saturating_sub(1);
+            if reopening && s.idle() {
+                s.batch_end = None; // the batch carries on
+            } else if s.idle() {
                 s.batch = Totals::default();
                 s.batch_start = Some(Instant::now());
                 s.batch_end = None;
@@ -311,7 +318,7 @@ impl Tracker {
     pub fn removed(&self, path: &Path) {
         self.with(|s| {
             let before = s.items.len();
-            s.items.retain(|i| !(i.path == path && i.is_waiting()));
+            s.items.retain(|i| !(crate::queue::same_path(&i.path, path) && i.is_waiting()));
             if s.items.len() < before {
                 s.batch.total = s.batch.total.saturating_sub(1);
                 if s.idle() {
@@ -344,7 +351,7 @@ impl Tracker {
     pub fn finished(&self, path: &Path, report: &Report) {
         let outcome = Outcome::from_report(report);
         self.with(|s| {
-            let Some(pos) = s.items.iter().position(|i| i.path == path && !i.is_done()) else {
+            let Some(pos) = s.items.iter().position(|i| crate::queue::same_path(&i.path, path) && !i.is_done()) else {
                 return;
             };
             let mut item = s.items.remove(pos);
@@ -388,6 +395,38 @@ impl Tracker {
         });
     }
 
+    /// Takes finished rows back for a retry: they leave the list and the batch counts, and the
+    /// next items queued join the same batch (other results stay). Call `reopen_done` after.
+    pub fn reopen(&self, ids: &[u64]) {
+        self.with(|s| {
+            let gone: Vec<Outcome> = s
+                .items
+                .iter()
+                .filter(|i| ids.contains(&i.id))
+                .filter_map(|i| i.outcome().cloned())
+                .collect();
+            s.items.retain(|i| !(ids.contains(&i.id) && i.is_done()));
+            let b = &mut s.batch;
+            for o in &gone {
+                b.total = b.total.saturating_sub(1);
+                b.finished = b.finished.saturating_sub(1);
+                let counter = match o {
+                    Outcome::Smaller { .. } => &mut b.smaller,
+                    Outcome::Unchanged(_) => &mut b.unchanged,
+                    Outcome::Skipped(_) => &mut b.skipped,
+                    Outcome::Failed(_) => &mut b.failed,
+                    Outcome::TimedOut(_) => &mut b.timed_out,
+                    Outcome::Cancelled => &mut b.cancelled,
+                };
+                *counter = counter.saturating_sub(1);
+            }
+            s.reopened = gone.len();
+        });
+    }
+    /// The retry has queued what it could: nothing is left to join the old batch.
+    pub fn reopen_done(&self) {
+        self.with(|s| s.reopened = 0);
+    }
     /// Removes finished rows (all, or only the given ids).
     pub fn clear_finished(&self, ids: Option<&[u64]>) {
         self.with(|s| {

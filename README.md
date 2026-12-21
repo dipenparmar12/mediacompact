@@ -196,6 +196,7 @@ mediacompact compress shot.png                # writes shot_compressed.png besid
 mediacompact compress shot.png --json --dry-run
 mediacompact batch D:\Screenshots --recursive --output D:\Optimized
 mediacompact status | pause | resume | stop
+mediacompact stop-all                         # stop all running and waiting pictures; the tray app keeps running
 mediacompact pause --minutes 5                # resumes by itself after 5 minutes
 mediacompact pause --until resume --only clipboard   # also: --only folders | batches
 mediacompact resume --only clipboard

@@ -1145,16 +1145,27 @@ fn retry(hwnd: HWND) {
         .filter(|s| matches!(s.1, Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped))
         .collect();
     let ids: Vec<u64> = rows.iter().map(|s| s.2).collect();
-    let paths: Vec<PathBuf> = rows.iter().map(|s| s.0.clone()).collect();
-    app.progress.clear_finished(Some(&ids));
-    app.start_batch(paths, false, None);
+    // A skipped file ("already processed") only runs again when forced.
+    let paths: Vec<(PathBuf, bool)> = rows
+        .iter()
+        .map(|s| (s.0.clone(), s.1 == Kind::Skipped))
+        .collect();
+    app.retry(&ids, &paths);
     refresh_if_open();
 }
 
 fn stop_selected(hwnd: HWND) {
     let app = super::app();
-    let running = paths_of(&selection(hwnd), |k| k == Kind::Running);
-    app.stop_running(&running);
+    let sel = selection(hwnd);
+    let running = paths_of(&sel, |k| k == Kind::Running);
+    let waiting = paths_of(&sel, |k| k == Kind::Waiting);
+    // A waiting item is stopped by taking it out of the queue: it never runs.
+    if !waiting.is_empty() {
+        app.remove_waiting(&waiting);
+    }
+    if !running.is_empty() {
+        app.stop_running(&running);
+    }
     refresh_if_open();
 }
 
@@ -1357,9 +1368,21 @@ fn context_menu(hwnd: HWND, at: POINT) {
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(has(Kind::Waiting), CM_RUN_NEXT, "Run next");
         add(has(Kind::Waiting), CM_RUN_LAST, "Run last");
-        add(has(Kind::Running), CM_STOP, "Stop");
+        let stop_text = match (has(Kind::Running), has(Kind::Waiting)) {
+            (false, true) => "Stop (do not run)",
+            _ => "Stop",
+        };
+        add(has(Kind::Running) || has(Kind::Waiting), CM_STOP, stop_text);
         add(!sel.is_empty(), CM_REMOVE, "Remove\tDel");
-        add(retry, CM_RETRY, "Retry");
+        let only_stopped = has(Kind::Stopped)
+            && !has(Kind::Failed)
+            && !has(Kind::TimedOut)
+            && !has(Kind::Skipped);
+        add(
+            retry,
+            CM_RETRY,
+            if only_stopped { "Start again" } else { "Retry" },
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(can_manage, CM_DELETE_ORIGINAL, "Delete original (Recycle Bin)");
         add(can_manage, CM_REPLACE_ORIGINAL, "Replace original with compressed");

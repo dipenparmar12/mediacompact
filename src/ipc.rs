@@ -78,6 +78,8 @@ pub enum Req {
         dry_run: bool,
     },
     CacheClean,
+    /// Stop every running picture and remove the waiting ones (watching goes on).
+    StopAll,
     /// Windows Explorer context menu action: `compress` (quick profile), `options` (open the
     /// options dialog) or `folder` (compress the pictures in folders).
     Context {

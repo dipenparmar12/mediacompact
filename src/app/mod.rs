@@ -77,6 +77,9 @@ pub enum TrayState {
 /// Areas paused until the user resumes, kept across restarts (data folder).
 const PAUSE_FILE: &str = "pause.json";
 
+/// Origin and settings a file was queued with, by `path_key`.
+type RetryInfo = std::collections::HashMap<String, (Origin, Option<Arc<FolderRule>>)>;
+
 pub struct App {
     pub engine: Arc<Engine>,
     pub queue: Arc<Queue>,
@@ -101,6 +104,9 @@ pub struct App {
     batch_lock: Mutex<()>,
     /// Bumped by Stop all; a batch started before it stops adding files.
     batch_epoch: AtomicU64,
+    /// How each stopped, failed or skipped file was queued (origin and settings), so Retry runs
+    /// it the same way. Keyed by `path_key`; bounded.
+    retry_info: Mutex<RetryInfo>,
     /// A config file that failed validation at start: saving settings must back it up first.
     pub config_was_invalid: bool,
     /// Paths from a context-menu "Compress with Options..." request, waiting for the UI thread.
@@ -503,11 +509,43 @@ impl App {
     pub fn stop_running(&self, paths: &[PathBuf]) {
         for p in paths {
             self.progress.stop_requested(p);
-            self.engine.cancel(p);
+            // A file the queue no longer knows has finished: a stop for it would only linger.
+            if self.queue.contains(p) {
+                self.engine.cancel(p);
+            }
         }
         self.post(WM_STATE);
     }
-
+    /// Runs finished rows again (`ids` are their rows, `paths` their files; a skipped one is
+    /// forced). Each file keeps the origin and settings it had; the batch totals are kept.
+    pub fn retry(&self, ids: &[u64], paths: &[(PathBuf, bool)]) -> usize {
+        self.progress.reopen(ids);
+        let mut queued = 0;
+        let mut plain = Vec::new();
+        for (p, force) in paths {
+            let known = self
+                .retry_info
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&crate::queue::path_key(p));
+            let Some((origin, rule)) = known else {
+                plain.push(p.clone());
+                continue;
+            };
+            let mut job = Job::new(p.clone(), origin, Duration::ZERO);
+            job.rule = rule;
+            job.force = *force;
+            if self.queue.push(job) == Push::Queued {
+                queued += 1;
+            }
+        }
+        if !plain.is_empty() {
+            queued += self.start_batch(plain, false, None);
+        }
+        self.progress.reopen_done();
+        self.post(WM_STATE);
+        queued
+    }
     /// Stops the given running items and takes them off the list once they have stopped.
     pub fn remove_running(&self, paths: &[PathBuf]) {
         for p in paths {
@@ -533,7 +571,14 @@ impl App {
                 .into_iter()
                 .filter(|i| i.is_running())
                 .map(|i| i.path)
-                .collect();
+                .collect::<Vec<PathBuf>>();
+            // A job a worker has just taken may not show as running yet: stop those too.
+            let mut running = running;
+            for p in self.queue.in_flight_paths() {
+                if !running.iter().any(|r| crate::queue::same_path(r, &p)) {
+                    running.push(p);
+                }
+            }
             (jobs, running)
         };
         self.stop_running(&running);
@@ -647,6 +692,18 @@ pub fn summarize(reports: &[Report]) -> String {
 fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
     let attention_before = app.progress.attention();
     app.progress.finished(&job.path, rep);
+    {
+        let key = crate::queue::path_key(&job.path);
+        let mut info = app.retry_info.lock().unwrap_or_else(|e| e.into_inner());
+        if rep.status == "compressed" {
+            info.remove(&key);
+        } else {
+            if info.len() >= 5000 {
+                info.clear();
+            }
+            info.insert(key, (job.origin.clone(), job.rule.clone()));
+        }
+    }
     let attention_tripped = !attention_before && app.progress.attention();
     if let Origin::Batch { id } = job.origin {
         app.batch_item_done(id, Some(rep));
@@ -909,6 +966,13 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
             app.post(WM_SETTINGS);
             Resp::ok()
         }
+        Req::StopAll => {
+            app.stop_all();
+            Resp {
+                message: Some("stopped all compression".into()),
+                ..Resp::ok()
+            }
+        }
         Req::Exit => {
             app.post(WM_EXIT);
             Resp {
@@ -1024,6 +1088,7 @@ pub fn run_tray() -> i32 {
         next_batch: AtomicU64::new(0),
         batch_lock: Mutex::new(()),
         batch_epoch: AtomicU64::new(0),
+        retry_info: Mutex::new(RetryInfo::new()),
         config_was_invalid: invalid.is_some(),
         pending_context: Mutex::new(None),
     });

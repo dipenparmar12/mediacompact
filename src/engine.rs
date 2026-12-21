@@ -99,7 +99,7 @@ pub struct Engine {
     handled: Mutex<std::collections::HashSet<u64>>,
     /// Files the user stopped before their worker started (waiting for a free slot, for the file
     /// to settle, or between retries). Their job ends as "cancelled" at the next check.
-    stops: Mutex<std::collections::HashSet<PathBuf>>,
+    stops: Mutex<std::collections::HashSet<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -157,7 +157,7 @@ impl Engine {
         if self.registry.cancel(path) {
             return true;
         }
-        lock(&self.stops).insert(path.to_path_buf());
+        lock(&self.stops).insert(crate::queue::path_key(path));
         // Wake jobs waiting for a slot, so a stopped one leaves without waiting its turn.
         let _g = lock(&self.slots.in_use);
         self.slots.cv.notify_all();
@@ -166,12 +166,16 @@ impl Engine {
 
     /// A file was queued again: an old stop request for it no longer applies.
     pub fn forget_stop(&self, path: &Path) {
-        lock(&self.stops).remove(path);
+        lock(&self.stops).remove(&crate::queue::path_key(path));
         self.registry.forget(path);
     }
 
     fn take_stop(&self, path: &Path) -> bool {
-        lock(&self.stops).remove(path)
+        lock(&self.stops).remove(&crate::queue::path_key(path))
+    }
+    /// A stop for this file is waiting to be taken.
+    fn has_stop(&self, path: &Path) -> bool {
+        lock(&self.stops).contains(&crate::queue::path_key(path))
     }
 
     fn stopped(&self, job: &Job) -> Outcome {
@@ -209,7 +213,7 @@ impl Engine {
     fn acquire(&self, path: &Path) -> Option<SlotGuard<'_>> {
         let mut n = lock(&self.slots.in_use);
         loop {
-            if lock(&self.stops).contains(path) {
+            if self.has_stop(path) {
                 return None;
             }
             if *n == 0 {
@@ -227,7 +231,14 @@ impl Engine {
                 *n += 1;
                 return Some(SlotGuard(&self.slots));
             }
-            n = self.slots.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+            // A timeout, not a plain wait: a stop that arrives between the check and the wait
+            // must not leave this job asleep.
+            n = self
+                .slots
+                .cv
+                .wait_timeout(n, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
@@ -414,6 +425,9 @@ impl Engine {
             .is_none_or(|age| age < Duration::from_secs(2));
         if matches!(job.origin, Origin::Folder(_)) && fresh {
             std::thread::sleep(STABLE_WAIT);
+            if self.take_stop(&path) {
+                return self.stopped(job);
+            }
             match std::fs::symlink_metadata(&path) {
                 Ok(m2) if index::identity(&m2) == ident => {}
                 _ => return self.busy(job, "file is still changing".into(), basis),
@@ -696,10 +710,28 @@ impl Engine {
     pub fn dispatch(self: &Arc<Self>, queue: &Arc<Queue>) {
         while let Some(work) = queue.pop() {
             match work {
-                Work::Job(mut job) => match self.run_job(&mut job, &Overrides::default()) {
-                    Outcome::Done(_) => queue.finish(&job.path),
-                    Outcome::Retry { delay, .. } => queue.requeue(job, delay),
-                },
+                Work::Job(mut job) => {
+                    let ov = Overrides {
+                        force: job.force,
+                        ..Overrides::default()
+                    };
+                    match self.run_job(&mut job, &ov) {
+                        Outcome::Done(_) => {
+                            self.forget_stop(&job.path); // a stop that came too late is over
+                            queue.finish(&job.path);
+                        }
+                        Outcome::Retry { delay, .. } => {
+                            // Stopped while it was being retried: it ends now, not after the
+                            // back-off, and is never put back in the queue.
+                            if self.take_stop(&job.path) {
+                                let _ = self.stopped(&job);
+                                queue.finish(&job.path);
+                            } else {
+                                queue.requeue(job, delay);
+                            }
+                        }
+                    }
+                }
                 Work::Reconcile(rules) => self.reconcile(queue, rules),
             }
         }

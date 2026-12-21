@@ -68,6 +68,7 @@ const WATCHED_MAX: usize = 40;
 const ID_WATCHED_END: usize = ID_WATCHED_BASE + WATCHED_MAX;
 const ID_WATCH_ADD: usize = 1011;
 const ID_WATCH_MANAGE: usize = 1012;
+const ID_STOP_ALL: usize = 1013;
 const HOTKEY_ID: i32 = 1;
 const MOD_NOREPEAT: u32 = 0x4000;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
@@ -257,6 +258,17 @@ fn show_menu(app: &Arc<App>) {
             item(MF_STRING, ID_RESUME, "Resume");
         }
         item(MF_POPUP, pause_menu(app) as usize, "Pause");
+        // Stopping must not depend on the progress window being open.
+        let busy = q.queued + q.in_flight > 0;
+        item(
+            if busy {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED | MF_DISABLED
+            },
+            ID_STOP_ALL,
+            "Stop all compression...",
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         item(MF_STRING, ID_FILE, "Compress Files...");
         item(MF_STRING, ID_FOLDER, "Compress Folders...");
@@ -557,6 +569,12 @@ fn on_command(app: &Arc<App>, id: usize) {
             pause_command(app, id);
         }
         ID_PROGRESS => progress_ui::open(app),
+        ID_STOP_ALL => {
+            let text = "Stop all compression now?\n\nThe pictures being compressed are stopped and the waiting ones are removed from the list. Pictures already compressed are kept, and watched folders and the clipboard keep working.\n\nTo stop for a while instead, use Pause.";
+            if win::ask(hwnd, text, "Stop all") {
+                app.stop_all();
+            }
+        }
         x if (ID_RECENT_BASE..ID_RECENT_BASE + RECENT_COUNT).contains(&x) => {
             let recent = recent_items(app);
             if let Some((_, path)) = recent.get(x - ID_RECENT_BASE) {

@@ -168,6 +168,7 @@ pub fn worker_main() -> u8 {
     0
 }
 
+#[derive(Clone)]
 struct Live {
     pid: u32,
     dir: PathBuf,
@@ -204,7 +205,7 @@ fn terminate_now(l: &Live) {
 
 /// Windows paths differ only by case: "C:\\Temp\\A.png" and "c:\\temp\\a.png" are one file.
 fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
-    a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    crate::queue::same_path(a, b)
 }
 
 /// Tracks running workers so they can be cancelled (one file from the progress view, or all of
@@ -234,25 +235,27 @@ impl Registry {
     /// The worker gets its cooperative grace period in `run`, then is terminated. When no
     /// worker is registered yet, the stop is remembered for the next start of `path`.
     pub fn cancel(&self, path: &std::path::Path) -> bool {
-        let stopped: Vec<Live> = {
-            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            let (hit, keep) = std::mem::take(&mut *live)
-                .into_iter()
-                .partition(|l| same_path(&l.path, path));
-            *live = keep;
-            if hit.is_empty() {
-                // Hold the live lock while recording this, so a worker that registers at the
-                // same moment always sees either the entry or the pending stop.
-                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                if !pending.iter().any(|p| same_path(p, path)) {
-                    pending.push(path.to_path_buf());
-                }
+        // The entry stays in `live` until the run ends, so a second Stop and the stop at exit
+        // still see the worker. The lock is held while signalling: `run` removes the entry before
+        // it closes the event handle.
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let hit: Vec<&Live> = live.iter().filter(|l| same_path(&l.path, path)).collect();
+        if hit.is_empty() {
+            // Recorded while the live lock is held, so a worker that registers at the same
+            // moment always sees either the entry or the pending stop.
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.iter().any(|p| same_path(p, path)) {
+                pending.push(path.to_path_buf());
             }
-            hit
-        };
-        let any = !stopped.is_empty();
-        self.stop(stopped);
-        any
+            return false;
+        }
+        self.stop(&hit);
+        true
+    }
+    /// True if a worker for `path` is running.
+    pub fn is_live(&self, path: &std::path::Path) -> bool {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().any(|l| same_path(&l.path, path))
     }
 
     /// A file is queued again: a stop requested for an earlier run no longer applies.
@@ -281,9 +284,12 @@ impl Registry {
         pending.len() != before
     }
 
-    fn stop(&self, live: Vec<Live>) {
+    fn stop(&self, live: &[&Live]) {
         let mut cancelled = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
         for l in live {
+            if cancelled.contains(&l.pid) {
+                continue; // already asked to stop: it is ending within its grace time
+            }
             cancelled.push(l.pid);
             if l.cancel_event != 0 {
                 // Ask the worker to stop between processing steps; `run` enforces the grace
@@ -291,7 +297,7 @@ impl Registry {
                 // SAFETY: event handle is owned by this worker run.
                 unsafe { SetEvent(l.cancel_event as HANDLE) };
             } else {
-                terminate_now(&l);
+                terminate_now(l);
             }
         }
     }

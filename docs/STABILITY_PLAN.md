@@ -1,6 +1,6 @@
 # Stability plan: stop, remove, resume and queue control
 
-Status: draft for review. Branch `feat/2026-12-updates`, written 2026-12-21.
+Status: implemented on branch `feat/2026-12-updates` (2026-12-21). See "Implementation status" at the end.
 
 Goal: what is deployed works 100% on Windows. This plan lists the problems found by reading the
 code, groups them, and gives a fix order. Each item says how sure we are:
@@ -132,6 +132,33 @@ manual Windows check from the list below.
 8. Quit the app during a run; no worker processes or temp files remain.
 9. Lock a file (open in an editor with sharing denied); the row explains why and can be retried later.
 10. Repeat 1 to 9 on Windows 10 and on a 125% and 150% scaling display.
+
+## Implementation status
+
+Decisions taken (the section E questions): Stop on a waiting item removes it from the queue (it never
+runs); Stop all is in the tray menu and as `mediacompact stop-all`; Retry keeps the item's original
+origin and settings.
+
+| Item | Result |
+|---|---|
+| A1 | Done: tray "Stop all compression...", IPC `StopAll`, CLI `stop-all` (`stop` still quits the app). |
+| A2 | Done: Stop works on waiting rows (removes them) and running rows. Pause is unchanged on purpose. |
+| A3 | Not changed: Pause lets the running file finish; use Stop to end it. |
+| B1 | Done: Stop all also stops every job a worker has taken (`Queue::in_flight_paths`). |
+| B2 | Done: a stopped job that ends in a retry is finished as stopped, never re-queued (`Engine::dispatch`). |
+| B3 | Done: stop requests are only recorded for files the queue knows, and cleared when a job ends. |
+| B4 | Done: the worker stays in the registry while it ends; a second Stop and quitting still see it. |
+| B5 | Done: stop is checked after the settle wait. |
+| B6 | Done: the slot wait wakes every 250 ms and re-checks. A job stuck inside a worker is still ended only by Stop or the timeout. |
+| C1, C2 | Done: `App::retry` re-queues with the saved origin and settings. |
+| C3 | Done: retrying a Skipped row forces the run. |
+| C4 | Not changed: a file added again to a batch *while it is being processed* can end the batch summary early. Rare; no data is lost. |
+| C5 | Done: `Tracker::reopen` keeps the batch totals and other results. |
+| C6 | Done: the menu says "Start again" for stopped rows. |
+| D1 | Done: one `path_key` (case, `\\?\` prefix, slashes) in the queue, engine, registry and progress rows. UNC and 8.3 short names are not expanded. |
+| D3 | Partly: new tests in `tests/stability.rs` cover the queue, tracker and registry. The Win32 window code itself is still checked by hand (checklist above). |
+| D4 | Open: Windows 10, high-DPI and antivirus are not tested. |
+| D5 | Not changed: a file locked for more than about 30 s still ends as failed; Retry works from the window. |
 
 ## Not examined yet
 

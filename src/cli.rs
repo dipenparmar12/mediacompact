@@ -85,6 +85,8 @@ enum Command {
     },
     /// Start the tray app (mediacompact-tray.exe next to this program)
     Start,
+    /// Stop all running and waiting compression; the tray app keeps running
+    StopAll,
     /// Stop the running tray app
     Stop,
     #[command(name = "__worker", hide = true)]
@@ -161,6 +163,7 @@ pub fn run() -> ExitCode {
             json,
         ),
         Command::Resume { only } => simple(&Req::Resume { only }, json),
+        Command::StopAll => simple(&Req::StopAll, json),
         Command::Stop => simple(&Req::Exit, json),
         Command::Cache {
             action: CacheAction::Clean,
