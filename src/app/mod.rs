@@ -61,6 +61,8 @@ struct BatchRun {
     show_result: bool,
     /// True while `start_batch_with` is still adding files to the queue.
     open: bool,
+    /// Files added by hand: when the run ends, settle what happens to the originals.
+    ask_originals: bool,
 }
 
 /// What the tray icon shows.
@@ -398,6 +400,21 @@ impl App {
         items: Vec<(PathBuf, Option<Arc<FolderRule>>)>,
         show_result: bool,
     ) -> usize {
+        self.queue_batch(items, show_result, false)
+    }
+    /// Queues files the user added by hand (dropped on the progress window, picked with Compress
+    /// Files). Nothing is changed while compressing; when the run ends the user is asked what to
+    /// do with the originals, or the saved choice (`drop_originals`) is applied.
+    pub fn start_batch_asking(&self, paths: Vec<PathBuf>, show_result: bool) -> usize {
+        let items = paths.into_iter().map(|p| (p, None)).collect();
+        self.queue_batch(items, show_result, true)
+    }
+    fn queue_batch(
+        &self,
+        items: Vec<(PathBuf, Option<Arc<FolderRule>>)>,
+        show_result: bool,
+        ask_originals: bool,
+    ) -> usize {
         let id = self.next_batch.fetch_add(1, Ordering::Relaxed) + 1;
         if items.is_empty() {
             return 0;
@@ -413,6 +430,7 @@ impl App {
                     reports: Vec::new(),
                     show_result,
                     open: true,
+                    ask_originals,
                 },
             );
         let mut accepted = 0;
@@ -475,18 +493,24 @@ impl App {
             }
             batches.remove(&id)
         };
-        if let Some(run) = finished
-            && run.show_result
-            && !run.reports.is_empty()
-            && !progress_ui::is_open()
-        {
-            std::thread::spawn(move || {
-                win::info(
-                    std::ptr::null_mut(),
-                    &summarize(&run.reports),
-                    "MediaCompact",
-                );
-            });
+        if let Some(run) = finished {
+            let summary = (run.show_result && !run.reports.is_empty() && !progress_ui::is_open())
+                .then(|| summarize(&run.reports));
+            let items = if run.ask_originals {
+                originals_of(&run.reports)
+            } else {
+                Vec::new()
+            };
+            if summary.is_some() || !items.is_empty() {
+                std::thread::spawn(move || {
+                    if let Some(text) = summary {
+                        win::info(std::ptr::null_mut(), &text, "MediaCompact");
+                    }
+                    if !items.is_empty() {
+                        settle_originals(items);
+                    }
+                });
+            }
         }
     }
 
@@ -687,6 +711,111 @@ pub fn summarize(reports: &[Report]) -> String {
         text += &format!("\n{name}: {}", r.reason.as_deref().unwrap_or(&r.status));
     }
     text
+}
+
+/// An original with the hashes saved for it, and its smaller copy with its own.
+type OriginalPair = (PathBuf, String, PathBuf, String);
+
+/// Every verified result whose original can be checked against its copy and moved.
+fn originals_of(reports: &[Report]) -> Vec<OriginalPair> {
+    reports
+        .iter()
+        .filter(|r| r.status == "compressed" && r.verified && !r.dry_run)
+        .filter_map(|r| {
+            let (src, out) = (PathBuf::from(&r.source), PathBuf::from(r.output.as_ref()?));
+            (!crate::queue::same_path(&src, &out)).then_some(())?;
+            Some((src, r.source_hash.clone()?, out, r.output_hash.clone()?))
+        })
+        .collect()
+}
+
+/// Applies the saved choice for the originals of a run, or asks.
+fn settle_originals(items: Vec<OriginalPair>) {
+    let Some(app) = APP.get() else {
+        return;
+    };
+    match app.engine.config().drop_originals {
+        config::DropOriginals::Keep => {}
+        config::DropOriginals::RecycleBin => {
+            let (done, failed) = move_to_bin(app, &items);
+            log::info(&format!(
+                "originals moved to the Recycle Bin: {done} done, {} kept",
+                failed.len()
+            ));
+        }
+        config::DropOriginals::Ask => ask_originals(app, &items),
+    }
+}
+
+/// Moves originals to the Recycle Bin after the engine checks each pair. Returns how many were
+/// moved and why the others stayed.
+fn move_to_bin(app: &Arc<App>, items: &[OriginalPair]) -> (usize, Vec<String>) {
+    let (mut done, mut failed) = (0, Vec::new());
+    for (src, sh, out, oh) in items {
+        match app.engine.recycle_original(src, sh, out, oh) {
+            Ok(()) => done += 1,
+            Err(e) => failed.push(format!(
+                "{}: {e}",
+                src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            )),
+        }
+    }
+    progress_ui::refresh_if_open();
+    (done, failed)
+}
+
+/// Asks what to do with the originals; the safe answer (keep both) is the default button.
+fn ask_originals(app: &Arc<App>, items: &[OriginalPair]) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDNO, MB_DEFBUTTON2, MB_YESNOCANCEL};
+    let none = std::ptr::null_mut();
+    let n = items.len();
+    let s = if n == 1 { "" } else { "s" };
+    let bytes: u64 = items
+        .iter()
+        .filter_map(|i| std::fs::metadata(&i.0).ok())
+        .map(|m| m.len())
+        .sum();
+    let text = format!(
+        "{n} picture{s} compressed. Nothing was changed: the smaller cop{} saved next to the original{s}.\n\nWhat should happen to the {n} original{s} ({})?\n\nYes: move the original{s} to the Recycle Bin (you can restore {})\nNo: keep both the original{s} and the smaller cop{}\nCancel: decide later",
+        if n == 1 { "y is" } else { "ies are" },
+        win::human(bytes),
+        if n == 1 { "it" } else { "them" },
+        if n == 1 { "y" } else { "ies" },
+    );
+    let flags = MB_YESNOCANCEL | MB_DEFBUTTON2 | win::MB_ICONQUESTION | win::MB_SETFOREGROUND;
+    let answer = win::message_box(none, &text, "MediaCompact: originals", flags);
+    let choice = if answer == win::IDYES {
+        let (done, failed) = move_to_bin(app, items);
+        let mut msg = format!("Moved {done} original{} to the Recycle Bin.", if done == 1 { "" } else { "s" });
+        if !failed.is_empty() {
+            msg += &format!(
+                "\n\nKept in place because they could not be checked or moved:\n{}",
+                failed.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+            );
+        }
+        win::info(none, &msg, "MediaCompact: originals");
+        config::DropOriginals::RecycleBin
+    } else if answer == IDNO {
+        config::DropOriginals::Keep
+    } else {
+        return; // Cancel: decide later
+    };
+    let what = if choice == config::DropOriginals::RecycleBin {
+        "move the originals to the Recycle Bin"
+    } else {
+        "keep the originals"
+    };
+    let text = format!(
+        "Do this every time, without asking?\n\nFrom now on MediaCompact will {what} after pictures you add yourself. You can change this in Settings."
+    );
+    if win::ask(none, &text, "MediaCompact: originals") {
+        let mut cfg = (*app.engine.config()).clone();
+        cfg.drop_originals = choice;
+        match cfg.validate().and_then(|()| cfg.save(&app.cfg_path)) {
+            Ok(()) => app.apply_config(cfg),
+            Err(e) => log::warn(&format!("could not save the choice: {e}")),
+        }
+    }
 }
 
 fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {

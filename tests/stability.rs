@@ -293,3 +293,77 @@ fn skipped_jobs_still_tell_the_hook_so_no_row_stays_compressing() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+// ---------- size limits: clipboard only, unless the setting says otherwise ----------
+
+#[test]
+fn size_limits_are_lifted_for_files_unless_the_setting_holds_them() {
+    let cfg = Config::default();
+    assert!(!cfg.eligibility.limit_files, "files are not limited by default");
+    let files = cfg.clone().for_files();
+    assert!(files.eligibility.max_megapixels >= 1000);
+    assert!(files.eligibility.max_input_mb >= 10_000);
+    assert_eq!(cfg.eligibility.max_megapixels, 20, "the clipboard keeps its limit");
+
+    let mut held = Config::default();
+    held.eligibility.limit_files = true;
+    assert_eq!(held.clone().for_files().eligibility.max_megapixels, 20);
+
+    // A folder rule's own limit still wins over the lifted default.
+    let rule = mediacompact::config::FolderRule {
+        max_input_mb: Some(5),
+        ..Default::default()
+    };
+    assert_eq!(rule.apply(&cfg).eligibility.max_input_mb, 5);
+    assert!(rule.apply(&cfg).eligibility.max_megapixels >= 1000);
+}
+
+#[test]
+fn old_config_files_still_load_and_ask_about_originals() {
+    let cfg: Config = serde_json::from_str("{}").unwrap();
+    assert_eq!(cfg.drop_originals, mediacompact::config::DropOriginals::Ask);
+    let cfg: Config = serde_json::from_str(r#"{"drop_originals":"recycle_bin"}"#).unwrap();
+    assert_eq!(
+        cfg.drop_originals,
+        mediacompact::config::DropOriginals::RecycleBin
+    );
+}
+
+#[test]
+fn a_picture_over_the_megapixel_limit_is_compressed_when_added_by_hand() {
+    use mediacompact::engine::{Engine, Overrides};
+    init();
+    let root = std::env::temp_dir().join(format!("mediacompact-stab-mp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("in")).unwrap();
+    // 5200 x 4000 = 20.8 megapixels: over the 20 MP clipboard limit.
+    let img = DynamicImage::ImageRgb8(RgbImage::from_fn(5200, 4000, |x, y| {
+        image::Rgb([(x / 200 * 9) as u8, (y / 200 * 9) as u8, 90])
+    }));
+    let mut buf = Vec::new();
+    // Compressed well enough to stay under the 50 MB input limit: only the megapixels differ.
+    PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Sub)
+        .write_image(img.as_bytes(), 5200, 4000, img.color().into())
+        .unwrap();
+    drop(img);
+    let src = root.join("in").join("big.png");
+    fs::write(&src, buf).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.eligibility.min_input_kb = 0;
+    cfg.eligibility.min_savings_kb = 0;
+    cfg.resources.cpu_defer_percent = 100;
+    cfg.effort = mediacompact::config::Effort::Eco;
+    let e = Engine::new(root.join("data"), cfg.clone());
+    let r = e.run_manual(&src, &Overrides::default());
+    assert_eq!(r.status, "compressed", "{:?}", r.reason);
+
+    // With the setting on, the same picture is held to the limit again.
+    let mut held = cfg;
+    held.eligibility.limit_files = true;
+    let e = Engine::new(root.join("data2"), held);
+    let r = e.run_manual(&src, &Overrides { force: true, ..Overrides::default() });
+    assert_eq!(r.status, "skipped", "{r:?}");
+    assert!(r.reason.clone().unwrap_or_default().contains("MP limit"), "{r:?}");
+    let _ = fs::remove_dir_all(root);
+}

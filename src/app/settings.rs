@@ -8,7 +8,7 @@
 
 use super::ui::{self, Builder, PRESETS, checked, ctl, num, preset_index, selected, text};
 use super::{App, rules, win};
-use crate::config::{
+use crate::config::{DropOriginals, 
     AuthStyle, ClipboardMode, ClipboardMultiple, Config, Effort, External, FolderRule, Format,
     Mode, Preset, ResponseStyle, parse_hotkey, parse_service_url,
 };
@@ -101,6 +101,8 @@ const ID_EXT_SKIP: i32 = 211;
 const ID_EXT_MAX_MB: i32 = 212;
 const ID_EXT_TEST: usize = 213;
 const ID_EXT_USAGE: i32 = 214;
+const ID_LIMIT_FILES: i32 = 215;
+const ID_DROP_ORIGINALS: i32 = 216;
 
 const LB_RESETCONTENT: u32 = 0x184;
 const LB_SETCURSEL: u32 = 0x186;
@@ -143,6 +145,15 @@ const CLIP_MULTIPLE: [(&str, ClipboardMultiple); 3] = [
     ),
     ("Do not compress them", ClipboardMultiple::Skip),
     ("Compress them automatically", ClipboardMultiple::Compress),
+];
+/// What happens to the originals of pictures added by hand, after they are compressed.
+const DROP_ORIGINALS: [(&str, DropOriginals); 3] = [
+    ("Ask me each time", DropOriginals::Ask),
+    ("Keep the originals and the smaller copies", DropOriginals::Keep),
+    (
+        "Move the originals to the Recycle Bin",
+        DropOriginals::RecycleBin,
+    ),
 ];
 const CLIP_MODES: [(&str, ClipboardMode); 3] = [
     (
@@ -782,6 +793,25 @@ fn build(hwnd: HWND, app: &Arc<App>) {
         b.edit(L + 350, 80, &n(v), id, true, 0);
         b.y += 32;
     }
+    b.check(
+        L,
+        W,
+        "Also hold files to the size and picture-size limits (off: only clipboard pictures)",
+        ID_LIMIT_FILES,
+        cfg.eligibility.limit_files,
+    );
+    b.y += 34;
+    b.label_at(L, 250, "Originals of pictures I add myself");
+    b.combo(
+        L + 260,
+        340,
+        ID_DROP_ORIGINALS,
+        &DROP_ORIGINALS.map(|e| e.0),
+        DROP_ORIGINALS
+            .iter()
+            .position(|e| e.1 == cfg.drop_originals)
+            .unwrap_or(0),
+    );
 
     *PAGES.lock().unwrap_or_else(|e| e.into_inner()) = b.made.to_vec();
     show_page(0);
@@ -983,6 +1013,8 @@ fn read(hwnd: HWND, current: &Config) -> Result<Config, String> {
     c.resources.timeout_seconds = num(hwnd, ID_TIMEOUT, "Timeout")?;
     c.clipboard.cache_mb = num(hwnd, ID_CACHE, "Cache limit")?;
     c.storage.permanent_output_budget_mb = num(hwnd, ID_BUDGET, "Output budget")?;
+    c.eligibility.limit_files = checked(hwnd, ID_LIMIT_FILES);
+    c.drop_originals = DROP_ORIGINALS[selected(hwnd, ID_DROP_ORIGINALS).min(DROP_ORIGINALS.len() - 1)].1;
     c.eligibility.min_input_kb = num(hwnd, ID_MIN_KB, "Minimum size")?;
     c.eligibility.min_savings_percent = num(hwnd, ID_MIN_PCT, "Minimum savings %")?;
     c.eligibility.min_savings_kb = num(hwnd, ID_MIN_SAVE_KB, "Minimum savings KB")?;

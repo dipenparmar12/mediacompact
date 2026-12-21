@@ -16,6 +16,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// File still locked or changing: wait 0.5 s, 1, 2, 4, 8, 16 s, then give up.
 const MAX_BUSY_RETRIES: u32 = 6;
 const STABLE_WAIT: Duration = Duration::from_millis(300);
+/// The most memory a worker is given on its own for a big file.
+const MAX_AUTO_MEMORY_MB: u64 = 8192;
 const MAX_RESOURCE_DELAY: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Default)]
@@ -299,6 +301,9 @@ impl Engine {
         let mut cfg = rule
             .as_ref()
             .map_or_else(|| (*base).clone(), |r| r.apply(&base));
+        if rule.is_none() && !matches!(job.origin, Origin::Clipboard { .. }) {
+            cfg = cfg.for_files(); // a rule's own limits (if any) were kept by `apply`
+        }
         cfg.format = ov.format.unwrap_or(cfg.format);
         cfg.mode = ov.mode.unwrap_or(cfg.mode);
         if let Some(r) = ov.reduction {
@@ -415,11 +420,22 @@ impl Engine {
 
         // Resource governor, at the job boundary.
         let need_mb = meta.len().saturating_mul(2) / (1024 * 1024) + 1;
-        match resources::decide(&cfg, &resources::snapshot(&dest), need_mb) {
+        let snapshot = resources::snapshot(&dest);
+        match resources::decide(&cfg, &snapshot, need_mb) {
             Decision::Go { eco } => {
                 *lock(&self.suspended) = None;
                 if eco {
                     cfg.effort = Effort::Eco;
+                }
+                // A big picture needs more than the usual memory budget: give this worker the
+                // RAM that is free (its share of it), instead of refusing the file.
+                if !is_clip && !cfg.eligibility.limit_files {
+                    let share = snapshot
+                        .free_ram_mb
+                        .saturating_sub(u64::from(cfg.resources.min_free_ram_mb))
+                        / u64::from(cfg.resources.workers.max(1));
+                    let room = u32::try_from(share.min(MAX_AUTO_MEMORY_MB)).unwrap_or(u32::MAX);
+                    cfg.resources.memory_mb = cfg.resources.memory_mb.max(room);
                 }
             }
             Decision::Defer(r) => return self.resources_retry(job, r, false),

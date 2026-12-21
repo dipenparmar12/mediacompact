@@ -415,6 +415,10 @@ pub struct Eligibility {
     pub min_savings_kb: u32,
     pub max_input_mb: u32,
     pub max_megapixels: u32,
+    /// Hold files to the two limits above as well. Off (the default): they apply to pictures
+    /// copied to the clipboard only, and every file you add (Explorer, drag and drop, folders,
+    /// watched folders) is compressed whatever its size.
+    pub limit_files: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,6 +476,21 @@ fn default_exclude_dirs() -> Vec<String> {
 }
 
 pub const ORIGINAL_DIR: &str = "Original";
+
+/// What happens to the originals of pictures you add yourself (dropped on the progress window
+/// or picked with Compress Files) once the smaller copies are saved. Nothing is ever changed
+/// while compressing: this is decided after the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropOriginals {
+    /// Ask after each run (the default).
+    #[default]
+    Ask,
+    /// Keep the originals and the smaller copies, without asking.
+    Keep,
+    /// Move the originals to the Recycle Bin after checking each copy, without asking.
+    RecycleBin,
+}
 
 /// What happens to a picture once a verified smaller copy of it is saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -655,7 +674,7 @@ impl FolderRule {
 
     /// The global config with this rule's overrides applied.
     pub fn apply(&self, base: &Config) -> Config {
-        let mut c = base.clone();
+        let mut c = base.clone().for_files();
         let e = &mut c.eligibility;
         e.min_input_kb = self.min_input_kb.unwrap_or(e.min_input_kb);
         e.max_input_mb = self.max_input_mb.unwrap_or(e.max_input_mb);
@@ -737,6 +756,8 @@ pub struct Config {
     /// Start compressing files dropped on the progress window right away. When off, dropped
     /// files wait in the list until the user presses Start.
     pub start_on_drop: bool,
+    /// What to do with the originals of pictures added by hand, after they are compressed.
+    pub drop_originals: DropOriginals,
     pub effort: Effort,
     pub mode: Mode,
     pub format: Format,
@@ -799,6 +820,7 @@ impl Default for Eligibility {
             min_savings_kb: 10,
             max_input_mb: 50,
             max_megapixels: 20,
+            limit_files: false,
         }
     }
 }
@@ -845,6 +867,7 @@ impl Default for Config {
             hotkeys: Hotkeys::default(),
             notifications: false,
             start_on_drop: true,
+            drop_originals: DropOriginals::default(),
             context_menu: ContextMenu::default(),
         }
     }
@@ -1135,6 +1158,15 @@ impl Config {
     }
 
     /// Hash of every setting that changes what a compression produces; part of the dedup key.
+    /// The config for a file the user (or a watched folder) added: the size and megapixel limits
+    /// are lifted unless `eligibility.limit_files` is on. Clipboard pictures keep them.
+    pub fn for_files(mut self) -> Config {
+        if !self.eligibility.limit_files {
+            self.eligibility.max_input_mb = NO_LIMIT_MB;
+            self.eligibility.max_megapixels = NO_LIMIT_MP;
+        }
+        self
+    }
     pub fn fingerprint(&self) -> String {
         let key = format!(
             "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}",
@@ -1152,6 +1184,10 @@ impl Config {
         blake3::hash(key.as_bytes()).to_hex()[..16].to_string()
     }
 }
+
+/// Stand-ins for "no limit" (1 TB, 1 million megapixels).
+const NO_LIMIT_MB: u32 = 1_000_000;
+const NO_LIMIT_MP: u32 = 1_000_000;
 
 /// Modifier bit values match Win32 `MOD_*`.
 pub const MOD_ALT: u32 = 1;

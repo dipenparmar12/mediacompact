@@ -1720,7 +1720,7 @@ fn on_drop(hwnd: HWND, app: &App, drop: HDROP) {
 fn submit_files(app: &App, files: Vec<PathBuf>) {
     if app.engine.config().start_on_drop {
         tray::batches_paused_note(app);
-        app.start_batch(files, false, None);
+        app.start_batch_asking(files, false);
     } else {
         let mut staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = NEXT_STAGED_ID.load(Ordering::Relaxed);
@@ -1751,7 +1751,7 @@ fn start_staged(hwnd: HWND) {
     }
     let app = super::app();
     tray::batches_paused_note(app);
-    app.start_batch(files, false, None);
+    app.start_batch_asking(files, false);
     refresh_if_open();
     let _ = hwnd;
 }

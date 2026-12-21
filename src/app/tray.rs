@@ -585,7 +585,7 @@ fn on_command(app: &Arc<App>, id: usize) {
             let files = picker::pick(hwnd, picker::Purpose::CompressFiles, None);
             if !files.is_empty() {
                 batches_paused_note(app);
-                app.start_batch(files, true, None);
+                app.start_batch_asking(files, true);
             }
         }
         ID_FOLDER => compress_ui::open(app, Vec::new()),

@@ -19,6 +19,7 @@ Every key is optional. Omit a key to get its default. Defaults below are from `s
 | `effort` | `"balanced"` | `eco` (Fast) \| `balanced` (Balanced, default) \| `adaptive` (Smart) \| `maximum` (Maximum). Fast tries one format; Balanced and Maximum compare PNG and WebP, but very large files use one format. Smart samples the image, picks one format and uses Balanced for screenshots or Fast for photos and noise-like images. Lossless modes stay lossless for every profile |
 | `mode` | `"strict_lossless"` | `strict_lossless` \| `pixel_lossless` \| `reduced` (**lossy**, see `quality`) \| `ai_optimized` (**not lossless**) |
 | `format` | `"smallest_compatible"` | `smallest_compatible` \| `png` \| `webp` \| `original` |
+| `drop_originals` | `"ask"` | what happens to the originals of pictures you add by hand (dropped on the progress window, Compress Files) after the smaller copies are saved. Nothing is changed while compressing. `ask`: a question after the run (Yes moves originals to the Recycle Bin after checking each copy, No keeps both, Cancel decides later, and you can save the answer); `keep`; `recycle_bin`. Compress Folders and watched folders have their own `originals` choice. |
 | `suffix` | `"_compressed"` | added to output names. AI mode always uses `_ai_optimized` |
 | `template` | `"{name}{suffix}.{ext}"` | tokens `{name} {suffix} {ext} {format} {saved_percent}` |
 | `notifications` | `false` | notifications; at most one every 15 seconds (`src/app/mod.rs`). A compressed clipboard picture shows a Windows toast with a preview of the result, both sizes and what was saved (`src/app/toast.rs`); other notices, and any toast that cannot be shown, use the tray balloon |
@@ -85,8 +86,9 @@ An online result is used only if it decodes, has the same size and stays above t
 | Key | Default | Meaning |
 |---|---|---|
 | `min_input_kb` | `100` | smaller files are skipped |
-| `max_input_mb` | `50` | larger files are skipped |
-| `max_megapixels` | `20` | checked from the header, before decoding |
+| `max_input_mb` | `50` | larger files are skipped (clipboard pictures only, unless `limit_files` is on) |
+| `max_megapixels` | `20` | checked from the header, before decoding (clipboard pictures only, unless `limit_files` is on) |
+| `limit_files` | `false` | `true` holds files you add (Explorer, drag and drop, folders, watched folders) to the two limits above too. Off, every file is compressed whatever its size, and the worker gets the free RAM it needs (up to 8 GB). A folder rule's own `max_input_mb` always applies. |
 | `min_savings_percent` | `5` | a copy must save at least this **and**... |
 | `min_savings_kb` | `10` | ...at least this much, or it is discarded |
 
