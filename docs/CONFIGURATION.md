@@ -16,7 +16,7 @@ Every key is optional. Omit a key to get its default. Defaults below are from `s
 |---|---|---|
 | `schema_version` | `1` | must be `1` |
 | `startup` | `false` | start with Windows (writes `HKCU\...\Run\MediaCompact`) |
-| `effort` | `"eco"` | `eco` \| `balanced` \| `adaptive` \| `maximum`. Eco tries one format; Balanced and Maximum compare PNG and WebP. Adaptive (`smart` is accepted too) samples the image, picks one format and uses Balanced for screenshots or Eco for photos and noise-like images |
+| `effort` | `"balanced"` | `eco` (Fast) \| `balanced` (Balanced, default) \| `adaptive` (Smart) \| `maximum` (Maximum). Fast tries one format; Balanced and Maximum compare PNG and WebP, but very large files use one format. Smart samples the image, picks one format and uses Balanced for screenshots or Fast for photos and noise-like images. Lossless modes stay lossless for every profile |
 | `mode` | `"strict_lossless"` | `strict_lossless` \| `pixel_lossless` \| `reduced` (**lossy**, see `quality`) \| `ai_optimized` (**not lossless**) |
 | `format` | `"smallest_compatible"` | `smallest_compatible` \| `png` \| `webp` \| `original` |
 | `suffix` | `"_compressed"` | added to output names. AI mode always uses `_ai_optimized` |
@@ -66,7 +66,7 @@ An online result is used only if it decodes, has the same size and stays above t
 
 | Key | Default | Meaning |
 |---|---|---|
-| `workers` | `1` | |
+| `workers` | `2` | concurrent workers; lower it if the machine is short of resources |
 | `queue_limit` | `32` | descriptors only (paths), not images |
 | `memory_mb` | `128` | per-job budget; jobs estimated above it are deferred. The worker's Job Object limit is this + 48 MB |
 | `min_free_ram_mb` | `512` | below this, jobs wait |
@@ -74,7 +74,7 @@ An online result is used only if it decodes, has the same size and stays above t
 | `min_free_disk_mb` | `500` | below this on the destination drive, stop (2 x input is added as headroom) |
 | `cpu_defer_percent` | `85` | new jobs wait while system CPU is above this |
 | `worker_cpu_percent` | `100` | hard CPU cap per worker; `100` means no cap |
-| `timeout_seconds` | `120` | base worker time limit. The effective limit is adjusted for file size (8 MB and up: 1.5x; 20 MB and up: 2x), effort (Fast: 0.75x; Maximum: 1.5x) and reduced-quality mode (1.5x), capped at 3600 s. A timed-out worker is killed after this plus 5 s |
+| `timeout_seconds` | `120` | base worker time limit. The effective limit is adjusted for file type (JPEG/WebP: 0.75x), file size (8 MB and up: 1.5x; 20 MB and up: 2x), effort (Fast: 0.75x; Maximum: 1.5x) and reduced-quality mode (1.5x), capped at 3600 s. A timed-out worker is killed after this plus 5 s |
 | `cancel_grace_ms` | `3000` | time a stopped worker gets to finish cooperatively before it and its child processes are terminated |
 | `temp_cleanup` | `true` | remove incomplete output and temporary files after a stop or timeout |
 | `battery_saver` | `"eco"` | `eco` \| `pause`: what to do while Windows battery saver is on |

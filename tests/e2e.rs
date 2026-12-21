@@ -123,6 +123,7 @@ fn wait(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
 
 fn rule_config(watch: &Path, extra: serde_json::Value) -> serde_json::Value {
     let mut c = serde_json::json!({
+        "effort": "eco",
         "folders": [{"path": watch.display().to_string(), "recursive": true}],
         "eligibility": {"min_input_kb": 0, "min_savings_kb": 0},
         "resources": {"cpu_defer_percent": 100},

@@ -934,6 +934,14 @@ impl Config {
             Effort::Maximum => t.saturating_mul(3) / 2,
             Effort::Balanced | Effort::Adaptive => t,
         };
+        // JPEG and WebP re-encodes are faster than PNG optimization.
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("jpg" | "jpeg" | "webp")) {
+            t = t.saturating_mul(3) / 4;
+        }
         if self.mode == Mode::Reduced {
             t = t.saturating_mul(3) / 2;
         }

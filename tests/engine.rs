@@ -347,11 +347,17 @@ fn folder_rules_filter_extensions_and_excluded_directories_and_route_outputs() {
         panic!("retry")
     };
     assert_eq!(r.status, "compressed", "{:?}", r.reason);
-    assert!(out.join("sub").join("b_compressed.png").exists());
-    assert!(!watch.join("sub").join("b_compressed.png").exists());
+    // Balanced effort compares PNG and WebP, so the winner may be either.
+    let name = if out.join("sub").join("b_compressed.png").exists() {
+        "b_compressed.png"
+    } else {
+        "b_compressed.webp"
+    };
+    assert!(out.join("sub").join(name).exists());
+    assert!(!watch.join("sub").join(name).exists());
     // Files inside an output folder are never picked up again.
     let mut job = Job::new(
-        out.join("sub").join("b_compressed.png"),
+        out.join("sub").join(name),
         Origin::Folder(watch.display().to_string()),
         Duration::ZERO,
     );

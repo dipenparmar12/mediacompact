@@ -34,6 +34,9 @@ fn test_cfg() -> Config {
     let mut c = Config::default();
     c.eligibility.min_input_kb = 0;
     c.eligibility.min_savings_kb = 0;
+    // These tests exercise the PNG path and expect .png names; Balanced and other profiles
+    // are selected explicitly where tested.
+    c.effort = Effort::Eco;
     c
 }
 

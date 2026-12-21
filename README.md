@@ -14,7 +14,7 @@ no account, and no background service other than the tray app itself.
   identical is thrown away.
 - **Small.** About 2.5 MB per program, about 12 MB of memory while idle (2 MB after the settings window has been closed), no CPU use while idle
   (measurements in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
-- **Careful with your machine.** One worker at a time, at below-normal priority, in a separate
+- **Careful with your machine.** Two workers by default, at below-normal priority, in a separate
   process with a memory limit and a timeout. It waits when RAM, CPU or disk space are low.
 
 A picture whose name already says "compressed" (or "_reduced", "_ai_optimized", or any word from your
@@ -234,8 +234,8 @@ Modes: **Strict lossless** (default), **Pixel lossless** (may drop safe metadata
 internal representation), **Reduced** (lossy, `reduction_percent` 1-90, output named `_reduced`; needs
 about 32 bytes of memory per pixel, so raise the memory limit to 512 MB or more for 4K images),
 **AI optimized** (opt-in, *not lossless*: shrinks the long edge to
-1568 px by default, output named `_ai_optimized`). Effort: **Eco** (default; tries one format),
-**Balanced** and **Maximum** (compare PNG and WebP one after the other).
+1568 px by default, output named `_ai_optimized`). Effort: **Fast** (tries one format),
+**Balanced** (default) and **Maximum** (compare PNG and WebP one after the other).
 
 Not implemented: TIFF, SVG, AVIF, JPEG XL, GIF/APNG optimization, audio/video, lossy re-encoding
 of any kind outside the Reduced and AI modes. GIF and APNG are skipped because frame and timing verification is not

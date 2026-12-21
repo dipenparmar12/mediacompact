@@ -128,6 +128,16 @@ pub fn worker_main() -> u8 {
     }
     #[cfg(debug_assertions)]
     inject_fault();
+    // Test hook: a long wait that ends as soon as a cooperative stop is requested.
+    #[cfg(debug_assertions)]
+    if let Ok(ms) = std::env::var("MEDIACOMPACT_TEST_WORKER_COOP_SLEEP_MS")
+        && let Ok(ms) = ms.parse::<u64>()
+    {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end && !crate::compression::is_cancelled() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     let mut input = String::new();
     if std::io::stdin()
         .take(MAX_REPLY * 4)

@@ -68,6 +68,34 @@ fn config_with_utf8_bom_is_accepted() {
 fn partial_config_falls_back_to_defaults_per_field() {
     let cfg = Config::parse(r#"{"effort": "balanced", "resources": {"memory_mb": 256}}"#).unwrap();
     assert_eq!(cfg.effort, Effort::Balanced);
+    // Effective timeout grows with file size, effort and reduced mode, within 1..=3600 s.
+    assert_eq!(Config::default().resources.timeout_seconds, 120);
+    assert_eq!(Config::default().resources.cancel_grace_ms, 3000);
+    assert!(Config::default().resources.temp_cleanup);
+    let dir = std::env::temp_dir().join(format!("mediacompact-timeout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let small = dir.join("small.png");
+    let huge = dir.join("huge.png");
+    std::fs::write(&small, vec![0u8; 1024]).unwrap();
+    std::fs::write(&huge, vec![0u8; 21 * 1024 * 1024]).unwrap();
+    let mut c = Config::default();
+    assert_eq!(c.effective_timeout_seconds(&small), 120);
+    assert_eq!(c.effective_timeout_seconds(&huge), 240);
+    let jpg = dir.join("small.jpg");
+    std::fs::write(&jpg, vec![0u8; 1024]).unwrap();
+    assert_eq!(c.effective_timeout_seconds(&jpg), 90);
+    c.mode = Mode::Reduced;
+    assert_eq!(c.effective_timeout_seconds(&small), 180);
+    c.mode = Mode::StrictLossless;
+    c.effort = Effort::Eco;
+    assert_eq!(c.effective_timeout_seconds(&small), 90);
+    c.effort = Effort::Maximum;
+    assert_eq!(c.effective_timeout_seconds(&small), 180);
+    c.resources.timeout_seconds = 3600;
+    c.mode = Mode::Reduced;
+    assert_eq!(c.effective_timeout_seconds(&huge), 3600);
+    let _ = std::fs::remove_dir_all(dir);
     assert_eq!(cfg.resources.memory_mb, 256);
     assert_eq!(cfg.resources.queue_limit, 32);
     assert_eq!(cfg.mode, Mode::StrictLossless);
