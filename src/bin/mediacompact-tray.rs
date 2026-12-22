@@ -9,7 +9,7 @@ fn main() -> std::process::ExitCode {
     }
     if args.first().map(String::as_str) == Some("--context") {
         return std::process::ExitCode::from(
-            mediacompact::app::context_menu::launch(&args[1..]) as u8,
+            mediacompact::app::context_menu::launch(&args[1..]) as u8
         );
     }
     std::process::ExitCode::from(mediacompact::app::run_tray() as u8)

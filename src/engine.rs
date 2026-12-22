@@ -408,8 +408,7 @@ impl Engine {
                 // (a retry) overrides any earlier record, skipped or compressed.
                 let output_gone = e.status == "compressed"
                     && e.out.as_deref().is_some_and(|o| !Path::new(o).exists());
-                (!ov.force && (!job.origin.is_explicit() || !output_gone))
-                    .then(|| already(e))
+                (!ov.force && (!job.origin.is_explicit() || !output_gone)).then(|| already(e))
             });
         if let Some(why) = known {
             return self.finish(job, Report::with(&path, "skipped", why), None);

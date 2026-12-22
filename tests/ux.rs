@@ -66,7 +66,11 @@ fn replace_verified_swaps_in_the_verified_copy_and_checks_both_files() {
     let leftovers: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains("mediacompact-replace-tmp"))
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .contains("mediacompact-replace-tmp")
+        })
         .collect();
     assert!(leftovers.is_empty());
     let _ = fs::remove_dir_all(&dir);
@@ -105,7 +109,7 @@ fn drop_start_setting_defaults_on_and_parses_off() {
     assert!(cfg.start_on_drop);
     let off: Config = serde_json::from_str(r#"{"start_on_drop": false}"#).unwrap();
     assert!(!off.start_on_drop);
-    assert!(off.context_menu.enabled == false, "context menu starts off");
+    assert!(!off.context_menu.enabled, "context menu starts off");
 }
 
 #[test]
@@ -240,18 +244,12 @@ fn pixel_fingerprint_matches_full_rgba16_hash_for_all_integer_layouts() {
                 g(x + 7, y, 256),
             ])
         })),
-        DynamicImage::ImageLuma16(ImageBuffer::from_fn(w, h, |x, y| {
-            Luma([g16(x, y, 65536)])
-        })),
+        DynamicImage::ImageLuma16(ImageBuffer::from_fn(w, h, |x, y| Luma([g16(x, y, 65536)]))),
         DynamicImage::ImageLumaA16(ImageBuffer::from_fn(w, h, |x, y| {
             LumaA([g16(x, y, 65536), g16(x + 2, y, 65536)])
         })),
         DynamicImage::ImageRgb16(ImageBuffer::from_fn(w, h, |x, y| {
-            Rgb([
-                g16(x, y, 65536),
-                g16(x + 4, y, 65536),
-                g16(x, y + 6, 65536),
-            ])
+            Rgb([g16(x, y, 65536), g16(x + 4, y, 65536), g16(x, y + 6, 65536)])
         })),
         DynamicImage::ImageRgba16(ImageBuffer::from_fn(w, h, |x, y| {
             Rgba([

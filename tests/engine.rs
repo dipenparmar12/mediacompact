@@ -141,7 +141,10 @@ fn second_run_dedups_by_identity_and_content_and_own_outputs_are_never_reprocess
                 .contains("_compressed")
         })
         .count();
-    assert_eq!(outputs, 2, "one per file, never a duplicate of the same file");
+    assert_eq!(
+        outputs, 2,
+        "one per file, never a duplicate of the same file"
+    );
     assert_eq!(e.stats().compressed, 2);
     let _ = fs::remove_dir_all(root);
 }

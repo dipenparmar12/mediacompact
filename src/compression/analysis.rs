@@ -57,10 +57,7 @@ pub fn analyze(img: &DynamicImage) -> Analysis {
         };
     }
     let total = u64::from(w) * u64::from(h);
-    let step = (((total + MAX_SAMPLES - 1) / MAX_SAMPLES) as f64)
-        .sqrt()
-        .ceil()
-        .max(1.0) as u32;
+    let step = (total.div_ceil(MAX_SAMPLES) as f64).sqrt().ceil().max(1.0) as u32;
     // 12-bit quantized colour histogram: 4 bits for each of red, green and blue.
     let mut hist = [0u32; 4096];
     let mut transparent = false;

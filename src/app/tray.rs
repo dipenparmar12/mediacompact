@@ -2,8 +2,8 @@
 
 use super::{
     App, TrayState, WM_BALLOON, WM_CONTEXT_OPTIONS, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE,
-    WM_TRAY, clipboard, compress_ui, context_ui, icon, picker, preview, progress_ui, settings, toast,
-    win,
+    WM_TRAY, clipboard, compress_ui, context_ui, icon, picker, preview, progress_ui, settings,
+    toast, win,
 };
 use crate::config::parse_hotkey;
 use crate::queue::{Area, Hold};
@@ -26,9 +26,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, HMENU, MF_DISABLED, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLIPBOARDUPDATE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 
 /// Resumes everything that is paused.

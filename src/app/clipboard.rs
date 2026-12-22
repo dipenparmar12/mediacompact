@@ -669,7 +669,9 @@ pub fn replace_image(
 
 #[cfg(test)]
 mod tests {
-    use super::{ClipboardAction, ClipboardAction::*, decide_for_pictures, looks_tabular, utf16_text};
+    use super::{
+        ClipboardAction, ClipboardAction::*, decide_for_pictures, looks_tabular, utf16_text,
+    };
     use crate::config::ClipboardMultiple;
 
     #[test]
@@ -697,15 +699,30 @@ mod tests {
     fn several_pictures_ask_only_for_small_sets() {
         assert_eq!(decide_for_pictures(2, ClipboardMultiple::Ask, 3), Ask);
         assert_eq!(decide_for_pictures(3, ClipboardMultiple::Ask, 3), Ask);
-        assert_eq!(decide_for_pictures(4, ClipboardMultiple::Ask, 3), ClipboardAction::Skip);
-        assert_eq!(decide_for_pictures(50, ClipboardMultiple::Ask, 3), ClipboardAction::Skip);
+        assert_eq!(
+            decide_for_pictures(4, ClipboardMultiple::Ask, 3),
+            ClipboardAction::Skip
+        );
+        assert_eq!(
+            decide_for_pictures(50, ClipboardMultiple::Ask, 3),
+            ClipboardAction::Skip
+        );
     }
 
     #[test]
     fn skip_and_compress_settings_apply_to_several_pictures() {
-        assert_eq!(decide_for_pictures(2, ClipboardMultiple::Skip, 3), ClipboardAction::Skip);
-        assert_eq!(decide_for_pictures(2, ClipboardMultiple::Compress, 3), Compress);
-        assert_eq!(decide_for_pictures(50, ClipboardMultiple::Compress, 3), Compress);
+        assert_eq!(
+            decide_for_pictures(2, ClipboardMultiple::Skip, 3),
+            ClipboardAction::Skip
+        );
+        assert_eq!(
+            decide_for_pictures(2, ClipboardMultiple::Compress, 3),
+            Compress
+        );
+        assert_eq!(
+            decide_for_pictures(50, ClipboardMultiple::Compress, 3),
+            Compress
+        );
     }
 
     #[test]

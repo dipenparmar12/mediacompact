@@ -164,7 +164,9 @@ pub fn replace_verified(
         .as_os_str()
         .eq_ignore_ascii_case(optimized.as_os_str())
     {
-        return Err(io::Error::other("the optimized copy is already the original"));
+        return Err(io::Error::other(
+            "the optimized copy is already the original",
+        ));
     }
     let (original, mut copy) = open_verified(&source, source_hash, &optimized, optimized_hash)?;
     let before = original.metadata()?;

@@ -114,7 +114,12 @@ fn hash_rgba16(img: &DynamicImage) -> [u8; 32] {
         return *blake3::hash(rgba.as_bytes()).as_bytes();
     };
     let channels = usize::from(color.channel_count());
-    let step = channels * if color.bytes_per_pixel() as usize == channels { 1 } else { 2 };
+    let step = channels
+        * if color.bytes_per_pixel() as usize == channels {
+            1
+        } else {
+            2
+        };
     let mut pixels = raw.chunks_exact(step);
     loop {
         buf.clear();

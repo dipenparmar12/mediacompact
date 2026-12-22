@@ -28,14 +28,26 @@ fn report(path: &str, status: &str, reason: &str) -> Report {
 
 #[test]
 fn windows_paths_that_differ_by_case_or_prefix_are_one_file() {
-    assert!(same_path(Path::new(r"C:\Pics\A.JPG"), Path::new(r"c:\pics\a.jpg")));
+    assert!(same_path(
+        Path::new(r"C:\Pics\A.JPG"),
+        Path::new(r"c:\pics\a.jpg")
+    ));
     assert!(same_path(
         Path::new(r"\\?\C:\Pics\a.jpg"),
         Path::new(r"C:\Pics\a.jpg")
     ));
-    assert!(same_path(Path::new("C:/Pics/a.jpg"), Path::new(r"C:\Pics\a.jpg")));
-    assert!(!same_path(Path::new(r"C:\Pics\a.jpg"), Path::new(r"C:\Pics\b.jpg")));
-    assert_eq!(path_key(Path::new(r"C:\X\Y.png")), path_key(Path::new(r"c:\x\y.PNG")));
+    assert!(same_path(
+        Path::new("C:/Pics/a.jpg"),
+        Path::new(r"C:\Pics\a.jpg")
+    ));
+    assert!(!same_path(
+        Path::new(r"C:\Pics\a.jpg"),
+        Path::new(r"C:\Pics\b.jpg")
+    ));
+    assert_eq!(
+        path_key(Path::new(r"C:\X\Y.png")),
+        path_key(Path::new(r"c:\x\y.PNG"))
+    );
 }
 
 #[test]
@@ -98,7 +110,10 @@ fn progress_rows_match_paths_by_windows_rules() {
     assert!(t.snapshot().items[0].is_running());
     t.stop_requested(&p(r"D:\B\a.PNG"));
     assert!(t.snapshot().items[0].stop_requested);
-    t.finished(&p(r"d:\b\a.png"), &report(r"D:\b\a.png", "cancelled", "stopped by you"));
+    t.finished(
+        &p(r"d:\b\a.png"),
+        &report(r"D:\b\a.png", "cancelled", "stopped by you"),
+    );
     let s = t.snapshot();
     assert_eq!(s.items.len(), 1);
     assert_eq!(s.items[0].outcome(), Some(&Outcome::Cancelled));
@@ -111,8 +126,14 @@ fn retrying_a_row_keeps_the_batch_totals_and_the_other_results() {
         t.queued(&p(&format!(r"D:\b\{n}.png")), Area::Batches);
         t.started(&p(&format!(r"D:\b\{n}.png")));
     }
-    t.finished(&p(r"D:\b\a.png"), &report(r"D:\b\a.png", "error", "file is locked"));
-    t.finished(&p(r"D:\b\b.png"), &report(r"D:\b\b.png", "cancelled", "stopped by you"));
+    t.finished(
+        &p(r"D:\b\a.png"),
+        &report(r"D:\b\a.png", "error", "file is locked"),
+    );
+    t.finished(
+        &p(r"D:\b\b.png"),
+        &report(r"D:\b\b.png", "cancelled", "stopped by you"),
+    );
     let mut ok = report(r"D:\b\c.png", "compressed", "");
     ok.original_bytes = Some(1000);
     ok.output_bytes = Some(500);
@@ -224,7 +245,10 @@ fn a_second_stop_still_finds_the_worker_and_the_run_ends_cancelled() {
     let report = runner.join().unwrap();
     assert_eq!(report.status, "cancelled", "{report:?}");
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert!(!registry.is_live(&src), "the entry is gone once the run ended");
+    assert!(
+        !registry.is_live(&src),
+        "the entry is gone once the run ended"
+    );
     // Nothing is left behind to cancel the next run of the same file.
     registry.forget(&src);
 
@@ -259,12 +283,18 @@ fn skipped_jobs_still_tell_the_hook_so_no_row_stays_compressing() {
     // A file that is gone.
     let gone = root.join("in").join("gone.png");
     let mut j = Job::new(gone.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
-    assert!(matches!(e.run_job(&mut j, &Overrides::default()), Outcome::Done(_)));
+    assert!(matches!(
+        e.run_job(&mut j, &Overrides::default()),
+        Outcome::Done(_)
+    ));
     // A directory, which is not a regular file.
     let dir = root.join("in").join("folder.png");
     fs::create_dir_all(&dir).unwrap();
     let mut j = Job::new(dir.clone(), Origin::Batch { id: 1 }, Duration::ZERO);
-    assert!(matches!(e.run_job(&mut j, &Overrides::default()), Outcome::Done(_)));
+    assert!(matches!(
+        e.run_job(&mut j, &Overrides::default()),
+        Outcome::Done(_)
+    ));
     // A file that was already processed.
     let src = png_file(&root.join("in"));
     assert_eq!(
@@ -280,11 +310,13 @@ fn skipped_jobs_still_tell_the_hook_so_no_row_stays_compressing() {
 
     let seen = seen.lock().unwrap();
     assert!(
-        seen.iter().any(|(p, s)| p.ends_with("gone.png") && s == "skipped"),
+        seen.iter()
+            .any(|(p, s)| p.ends_with("gone.png") && s == "skipped"),
         "{seen:?}"
     );
     assert!(
-        seen.iter().any(|(p, s)| p.ends_with("folder.png") && s == "skipped"),
+        seen.iter()
+            .any(|(p, s)| p.ends_with("folder.png") && s == "skipped"),
         "{seen:?}"
     );
     assert!(
@@ -299,11 +331,17 @@ fn skipped_jobs_still_tell_the_hook_so_no_row_stays_compressing() {
 #[test]
 fn size_limits_are_lifted_for_files_unless_the_setting_holds_them() {
     let cfg = Config::default();
-    assert!(!cfg.eligibility.limit_files, "files are not limited by default");
+    assert!(
+        !cfg.eligibility.limit_files,
+        "files are not limited by default"
+    );
     let files = cfg.clone().for_files();
     assert!(files.eligibility.max_megapixels >= 1000);
     assert!(files.eligibility.max_input_mb >= 10_000);
-    assert_eq!(cfg.eligibility.max_megapixels, 20, "the clipboard keeps its limit");
+    assert_eq!(
+        cfg.eligibility.max_megapixels, 20,
+        "the clipboard keeps its limit"
+    );
 
     let mut held = Config::default();
     held.eligibility.limit_files = true;
@@ -364,7 +402,10 @@ fn a_picture_over_the_megapixel_limit_is_compressed_when_added_by_hand() {
     let e = Engine::new(root.join("data2"), held);
     let r = e.run_manual(&src, &Overrides::default());
     assert_eq!(r.status, "skipped", "{r:?}");
-    assert!(r.reason.clone().unwrap_or_default().contains("MP limit"), "{r:?}");
+    assert!(
+        r.reason.clone().unwrap_or_default().contains("MP limit"),
+        "{r:?}"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
@@ -394,7 +435,10 @@ fn a_copy_of_a_processed_file_and_a_forced_retry_are_compressed_again() {
     // The same file again is "already processed" ...
     assert_eq!(e.run_manual(&a, &ov).status, "skipped");
     // ... unless the user retries it.
-    let forced = Overrides { force: true, ..Overrides::default() };
+    let forced = Overrides {
+        force: true,
+        ..Overrides::default()
+    };
     assert_eq!(e.run_manual(&a, &forced).status, "compressed");
     // The same bytes in another folder are a different file: compressed, not skipped.
     let r = e.run_manual(&b, &ov);

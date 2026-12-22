@@ -36,8 +36,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
-    ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCOLUMNW, NMBCDROPDOWN,
-    LVHITTESTINFO, NMHDR, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, OpenThemeData,
+    ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCOLUMNW, LVHITTESTINFO,
+    NMBCDROPDOWN, NMHDR, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, OpenThemeData,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus};
@@ -160,9 +160,7 @@ impl Row {
         let sh = self.source_hash.clone()?;
         let oh = self.output_hash.clone()?;
         let out = self.output.clone().filter(|o| o.exists())?;
-        self.path
-            .exists()
-            .then(|| (self.path.clone(), sh, out, oh))
+        self.path.exists().then(|| (self.path.clone(), sh, out, oh))
     }
 }
 
@@ -821,14 +819,8 @@ fn refresh(hwnd: HWND) {
         let staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
         rows.extend(staged.iter().map(staged_row));
     }
-    rows.extend(
-        waiting
-            .into_iter()
-            .map(|i| row_of(app, i, &snap.items)),
-    );
-    rows.extend(
-        done.map(|i| row_of(app, i, &snap.items)),
-    );
+    rows.extend(waiting.into_iter().map(|i| row_of(app, i, &snap.items)));
+    rows.extend(done.map(|i| row_of(app, i, &snap.items)));
     rows.retain(|r| shown(r.kind, filter));
 
     let mut v = VIEW.lock().unwrap_or_else(|e| e.into_inner());
@@ -1041,10 +1033,7 @@ fn update_buttons(hwnd: HWND) {
         ID_DELETE_ORIGINALS as i32,
         v.rows.iter().any(|r| r.manageable().is_some()),
     );
-    let any_staged = !STAGED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty();
+    let any_staged = !STAGED.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     ui::enable(hwnd, ID_START as i32, any_staged);
 }
 
@@ -1142,7 +1131,12 @@ fn remove(hwnd: HWND) {
         .filter(|s| {
             matches!(
                 s.1,
-                Kind::Smaller | Kind::Unchanged | Kind::Skipped | Kind::Failed | Kind::TimedOut | Kind::Stopped
+                Kind::Smaller
+                    | Kind::Unchanged
+                    | Kind::Skipped
+                    | Kind::Failed
+                    | Kind::TimedOut
+                    | Kind::Stopped
             )
         })
         .map(|s| s.2)
@@ -1162,7 +1156,12 @@ fn remove(hwnd: HWND) {
 fn retry(hwnd: HWND, all: bool) {
     let app = super::app();
     let mut sel = selection(hwnd);
-    let can = |s: &Selected| matches!(s.1, Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped);
+    let can = |s: &Selected| {
+        matches!(
+            s.1,
+            Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped
+        )
+    };
     // Nothing selected (or nothing retryable in the selection): retry every row that can be.
     if all || !sel.iter().any(can) {
         sel = all_rows(hwnd);
@@ -1298,7 +1297,12 @@ fn delete_originals(hwnd: HWND, items: Vec<(PathBuf, String, PathBuf, String)>) 
     if !failed.is_empty() {
         msg += &format!(
             "\n\nKept in place because they could not be checked or moved:\n{}",
-            failed.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+            failed
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
         );
     }
     win::info(hwnd, &msg, "Delete originals");
@@ -1340,7 +1344,12 @@ fn replace_originals(hwnd: HWND, items: Vec<(PathBuf, String, PathBuf, String)>)
     if !failed.is_empty() {
         msg += &format!(
             "\n\nLeft unchanged because they could not be checked or replaced:\n{}",
-            failed.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+            failed
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
         );
     }
     win::info(hwnd, &msg, "Replace originals");
@@ -1362,18 +1371,19 @@ fn all_manageable() -> Vec<(PathBuf, String, PathBuf, String)> {
 fn context_menu(hwnd: HWND, at: POINT) {
     let sel = selection(hwnd);
     let has = |k: Kind| sel.iter().any(|s| s.1 == k);
-    let retry = sel
-        .iter()
-        .any(|s| matches!(s.1, Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped));
+    let retry = sel.iter().any(|s| {
+        matches!(
+            s.1,
+            Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped
+        )
+    });
     let has_retryable_row = VIEW
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .rows
         .iter()
         .any(Row::retryable);
-    let has_output = sel
-        .iter()
-        .any(|s| s.4.as_ref().is_some_and(|o| o.exists()));
+    let has_output = sel.iter().any(|s| s.4.as_ref().is_some_and(|o| o.exists()));
     let can_manage = !manageable_of(&sel).is_empty();
     // SAFETY: popup-menu construction; destroyed before returning.
     unsafe {
@@ -1392,7 +1402,11 @@ fn context_menu(hwnd: HWND, at: POINT) {
         add(has_output, CM_OPEN_COMPRESSED, "Open compressed copy");
         add(one, CM_SHOW, "Show in folder");
         add(one, CM_PREVIEW, "Preview");
-        add(one && has_output, CM_COMPARE, "Compare original and compressed");
+        add(
+            one && has_output,
+            CM_COMPARE,
+            "Compare original and compressed",
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(has(Kind::Waiting), CM_RUN_NEXT, "Run next");
         add(has(Kind::Waiting), CM_RUN_LAST, "Run last");
@@ -1402,10 +1416,8 @@ fn context_menu(hwnd: HWND, at: POINT) {
         };
         add(has(Kind::Running) || has(Kind::Waiting), CM_STOP, stop_text);
         add(!sel.is_empty(), CM_REMOVE, "Remove\tDel");
-        let only_stopped = has(Kind::Stopped)
-            && !has(Kind::Failed)
-            && !has(Kind::TimedOut)
-            && !has(Kind::Skipped);
+        let only_stopped =
+            has(Kind::Stopped) && !has(Kind::Failed) && !has(Kind::TimedOut) && !has(Kind::Skipped);
         add(
             retry,
             CM_RETRY,
@@ -1417,8 +1429,16 @@ fn context_menu(hwnd: HWND, at: POINT) {
             "Retry all (skipped, failed and stopped)",
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        add(can_manage, CM_DELETE_ORIGINAL, "Delete original (Recycle Bin)");
-        add(can_manage, CM_REPLACE_ORIGINAL, "Replace original with compressed");
+        add(
+            can_manage,
+            CM_DELETE_ORIGINAL,
+            "Delete original (Recycle Bin)",
+        );
+        add(
+            can_manage,
+            CM_REPLACE_ORIGINAL,
+            "Replace original with compressed",
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(!sel.is_empty(), CM_COPY, "Copy path");
         add(!sel.is_empty(), CM_COPY_DIAG, "Copy task details");
@@ -1526,7 +1546,11 @@ fn command(hwnd: HWND, id: usize, code: usize) {
             if let Some(s) = selection(hwnd).first() {
                 match s.4.as_ref().filter(|o| o.exists()) {
                     Some(out) => win::shell_open(out),
-                    None => win::info(hwnd, "The compressed copy no longer exists.", "MediaCompact"),
+                    None => win::info(
+                        hwnd,
+                        "The compressed copy no longer exists.",
+                        "MediaCompact",
+                    ),
                 }
             }
         }
@@ -1832,7 +1856,12 @@ fn notify(hwnd: HWND, lp: LPARAM) -> LRESULT {
             if row >= 0 {
                 // SAFETY: list-view state query on our own control.
                 let selected = unsafe {
-                    SendMessageW(list, 0x102C, row as usize, (LVIS_SELECTED | LVIS_FOCUSED) as isize)
+                    SendMessageW(
+                        list,
+                        0x102C,
+                        row as usize,
+                        (LVIS_SELECTED | LVIS_FOCUSED) as isize,
+                    )
                 } as u32;
                 if selected & LVIS_SELECTED == 0 {
                     set_state(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);

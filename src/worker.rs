@@ -228,7 +228,10 @@ impl Registry {
             cancelled.push(l.pid);
             terminate_now(&l);
         }
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Asks the worker compressing `path` to stop, if any. Returns whether one was running.

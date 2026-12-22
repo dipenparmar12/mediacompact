@@ -143,7 +143,11 @@ fn folder_rule_with_overrides_parses_and_applies() {
     );
     assert_eq!(eff.mode, Mode::PixelLossless);
     assert_eq!(eff.effort, Effort::Maximum);
-    assert_eq!(cfg.effort, Effort::Balanced, "the global setting is untouched");
+    assert_eq!(
+        cfg.effort,
+        Effort::Balanced,
+        "the global setting is untouched"
+    );
     assert_eq!(eff.template, "{name}.optimized.{ext}");
     assert!(rule.extension_allowed(Path::new("a.PNG")));
     assert!(

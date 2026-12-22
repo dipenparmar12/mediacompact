@@ -318,7 +318,8 @@ impl Tracker {
     pub fn removed(&self, path: &Path) {
         self.with(|s| {
             let before = s.items.len();
-            s.items.retain(|i| !(crate::queue::same_path(&i.path, path) && i.is_waiting()));
+            s.items
+                .retain(|i| !(crate::queue::same_path(&i.path, path) && i.is_waiting()));
             if s.items.len() < before {
                 s.batch.total = s.batch.total.saturating_sub(1);
                 if s.idle() {
@@ -351,7 +352,11 @@ impl Tracker {
     pub fn finished(&self, path: &Path, report: &Report) {
         let outcome = Outcome::from_report(report);
         self.with(|s| {
-            let Some(pos) = s.items.iter().position(|i| crate::queue::same_path(&i.path, path) && !i.is_done()) else {
+            let Some(pos) = s
+                .items
+                .iter()
+                .position(|i| crate::queue::same_path(&i.path, path) && !i.is_done())
+            else {
                 return;
             };
             let mut item = s.items.remove(pos);

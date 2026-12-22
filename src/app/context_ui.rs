@@ -10,18 +10,19 @@ use super::ui::{self, Builder, PRESETS, checked, selected, text};
 use super::{App, win};
 use crate::config::Mode;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::DeleteObject;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx};
+use windows_sys::Win32::UI::Controls::{
+    ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+};
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
     IsDialogMessageW, MSG, RegisterClassW, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_OVERLAPPED,
-    WS_SYSMENU,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -197,7 +198,13 @@ fn build(hwnd: HWND, dpi: u32, app: &App) {
         -1,
     );
     b.y = 292;
-    b.check(16, 468, "Include sub-folders", ID_RECURSIVE, cm.recursive_folders);
+    b.check(
+        16,
+        468,
+        "Include sub-folders",
+        ID_RECURSIVE,
+        cm.recursive_folders,
+    );
     b.y += 28;
     b.note(
         16,

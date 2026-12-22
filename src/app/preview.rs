@@ -19,10 +19,10 @@ use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BeginPaint, COLOR_BTNFACE, COLOR_WINDOWTEXT, DEFAULT_GUI_FONT,
-    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, GetSysColor, GetSysColorBrush,
-    InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetTextColor, StretchDIBits,
-    TRANSPARENT,
+    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, GetSysColor,
+    GetSysColorBrush, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
+    StretchDIBits, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::InitCommonControlsEx;
@@ -225,7 +225,11 @@ fn ensure_window(owner: HWND) -> HWND {
         }
         WINDOW.store(hwnd as isize, Ordering::Relaxed);
         for (id, text, style) in [
-            (ID_OPEN_ORIGINAL, "Open original", BS_PUSHBUTTON as u32 | WS_TABSTOP),
+            (
+                ID_OPEN_ORIGINAL,
+                "Open original",
+                BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            ),
             (
                 ID_OPEN_COMPRESSED,
                 "Open compressed",
@@ -296,7 +300,10 @@ fn update_buttons(hwnd: HWND) {
     };
     // SAFETY: enabling or disabling our own child controls.
     unsafe {
-        EnableWindow(GetDlgItem(hwnd, ID_OPEN_ORIGINAL as i32), i32::from(has_left));
+        EnableWindow(
+            GetDlgItem(hwnd, ID_OPEN_ORIGINAL as i32),
+            i32::from(has_left),
+        );
         EnableWindow(
             GetDlgItem(hwnd, ID_OPEN_COMPRESSED as i32),
             i32::from(has_right),
@@ -433,7 +440,10 @@ fn draw_pane(hdc: windows_sys::Win32::Graphics::Gdi::HDC, rc: RECT, pane: &Pane,
         right: rc.right - p(8),
         bottom: rc.bottom - p(8),
     };
-    let (aw, ah) = ((area.right - area.left).max(1), (area.bottom - area.top).max(1));
+    let (aw, ah) = (
+        (area.right - area.left).max(1),
+        (area.bottom - area.top).max(1),
+    );
     if pane.w == 0 || pane.h == 0 || pane.bgra.is_empty() {
         return;
     }

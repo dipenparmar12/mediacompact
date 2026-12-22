@@ -756,7 +756,9 @@ fn move_to_bin(app: &Arc<App>, items: &[OriginalPair]) -> (usize, Vec<String>) {
             Ok(()) => done += 1,
             Err(e) => failed.push(format!(
                 "{}: {e}",
-                src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                src.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             )),
         }
     }
@@ -786,11 +788,19 @@ fn ask_originals(app: &Arc<App>, items: &[OriginalPair]) {
     let answer = win::message_box(none, &text, "MediaCompact: originals", flags);
     let choice = if answer == win::IDYES {
         let (done, failed) = move_to_bin(app, items);
-        let mut msg = format!("Moved {done} original{} to the Recycle Bin.", if done == 1 { "" } else { "s" });
+        let mut msg = format!(
+            "Moved {done} original{} to the Recycle Bin.",
+            if done == 1 { "" } else { "s" }
+        );
         if !failed.is_empty() {
             msg += &format!(
                 "\n\nKept in place because they could not be checked or moved:\n{}",
-                failed.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+                failed
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
             );
         }
         win::info(none, &msg, "MediaCompact: originals");
@@ -1065,7 +1075,9 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
             recursive,
         } => match action.as_str() {
             "options" => {
-                *app.pending_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(paths);
+                *app.pending_context
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(paths);
                 app.post(WM_CONTEXT_OPTIONS);
                 Resp::ok()
             }

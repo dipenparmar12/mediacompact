@@ -75,8 +75,7 @@ fn search_png(
     if remaining.is_zero() {
         return None;
     }
-    let packed =
-        png::optimize(&png_bytes, cfg.effort, Mode::PixelLossless, remaining).ok()?;
+    let packed = png::optimize(&png_bytes, cfg.effort, Mode::PixelLossless, remaining).ok()?;
     Some((packed, best_p))
 }
 

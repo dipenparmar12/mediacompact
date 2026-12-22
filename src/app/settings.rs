@@ -8,9 +8,9 @@
 
 use super::ui::{self, Builder, PRESETS, checked, ctl, num, preset_index, selected, text};
 use super::{App, rules, win};
-use crate::config::{DropOriginals, 
-    AuthStyle, ClipboardMode, ClipboardMultiple, Config, Effort, External, FolderRule, Format,
-    Mode, Preset, ResponseStyle, parse_hotkey, parse_service_url,
+use crate::config::{
+    AuthStyle, ClipboardMode, ClipboardMultiple, Config, DropOriginals, Effort, External,
+    FolderRule, Format, Mode, Preset, ResponseStyle, parse_hotkey, parse_service_url,
 };
 use crate::external;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -126,7 +126,10 @@ const TABS: [&str; 6] = [
 pub(super) const EFFORTS: [(&str, Effort); 4] = [
     ("Fast - lightest on your PC", Effort::Eco),
     ("Balanced (recommended) - smaller files", Effort::Balanced),
-    ("Smart - picks a fitting speed for each picture", Effort::Adaptive),
+    (
+        "Smart - picks a fitting speed for each picture",
+        Effort::Adaptive,
+    ),
     ("Maximum - slowest, smallest files", Effort::Maximum),
 ];
 pub(super) const FORMATS: [(&str, Format); 4] = [
@@ -139,17 +142,17 @@ pub(super) const FORMATS: [(&str, Format); 4] = [
     ("Keep the original file type", Format::Original),
 ];
 const CLIP_MULTIPLE: [(&str, ClipboardMultiple); 3] = [
-    (
-        "Ask me before compressing them",
-        ClipboardMultiple::Ask,
-    ),
+    ("Ask me before compressing them", ClipboardMultiple::Ask),
     ("Do not compress them", ClipboardMultiple::Skip),
     ("Compress them automatically", ClipboardMultiple::Compress),
 ];
 /// What happens to the originals of pictures added by hand, after they are compressed.
 const DROP_ORIGINALS: [(&str, DropOriginals); 3] = [
     ("Ask me each time", DropOriginals::Ask),
-    ("Keep the originals and the smaller copies", DropOriginals::Keep),
+    (
+        "Keep the originals and the smaller copies",
+        DropOriginals::Keep,
+    ),
     (
         "Move the originals to the Recycle Bin",
         DropOriginals::RecycleBin,
@@ -481,7 +484,11 @@ fn build(hwnd: HWND, app: &Arc<App>) {
         true,
         0,
     );
-    b.label_at(L + 280, 320, "More pictures are kept as they are (2 to 20).");
+    b.label_at(
+        L + 280,
+        320,
+        "More pictures are kept as they are (2 to 20).",
+    );
     b.y += 32;
     b.check(
         L + 20,
@@ -1014,7 +1021,8 @@ fn read(hwnd: HWND, current: &Config) -> Result<Config, String> {
     c.clipboard.cache_mb = num(hwnd, ID_CACHE, "Cache limit")?;
     c.storage.permanent_output_budget_mb = num(hwnd, ID_BUDGET, "Output budget")?;
     c.eligibility.limit_files = checked(hwnd, ID_LIMIT_FILES);
-    c.drop_originals = DROP_ORIGINALS[selected(hwnd, ID_DROP_ORIGINALS).min(DROP_ORIGINALS.len() - 1)].1;
+    c.drop_originals =
+        DROP_ORIGINALS[selected(hwnd, ID_DROP_ORIGINALS).min(DROP_ORIGINALS.len() - 1)].1;
     c.eligibility.min_input_kb = num(hwnd, ID_MIN_KB, "Minimum size")?;
     c.eligibility.min_savings_percent = num(hwnd, ID_MIN_PCT, "Minimum savings %")?;
     c.eligibility.min_savings_kb = num(hwnd, ID_MIN_SAVE_KB, "Minimum savings KB")?;
@@ -1214,11 +1222,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let start = Some(current.trim())
                         .filter(|t| t.contains('\\'))
                         .map(std::path::Path::new);
-                    if let Some(dir) = super::picker::folder(
-                        hwnd,
-                        super::picker::Purpose::CopiesFolder,
-                        start,
-                    ) {
+                    if let Some(dir) =
+                        super::picker::folder(hwnd, super::picker::Purpose::CopiesFolder, start)
+                    {
                         ui::set_text(hwnd, ID_CTX_OUT, &dir.display().to_string());
                     }
                 }

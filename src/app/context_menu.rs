@@ -108,9 +108,7 @@ pub fn plan(cfg: &Config, exe: &Path) -> Vec<RegOp> {
                     name: "MultiSelectModel".into(),
                     value: "Player".into(),
                 });
-                let cmd = format!(
-                    "\"{exe}\" --context {args} \"{placeholder}\""
-                );
+                let cmd = format!("\"{exe}\" --context {args} \"{placeholder}\"");
                 ops.push(RegOp::SetString {
                     path: format!(r"{child}\command"),
                     name: String::new(),
@@ -150,11 +148,7 @@ pub fn plan(cfg: &Config, exe: &Path) -> Vec<RegOp> {
         file_actions.push(("Compress", "Compress with MediaCompact", "compress"));
     }
     if ctx.compress_options {
-        file_actions.push((
-            "CompressOptions",
-            "Compress with Options...",
-            "options",
-        ));
+        file_actions.push(("CompressOptions", "Compress with Options...", "options"));
     }
     if !file_actions.is_empty() && ctx.files {
         for ext in &ctx.file_types {
@@ -322,11 +316,9 @@ pub fn collect(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf> {
             };
             crate::engine::scan(&rule, p, &mut files);
         } else if p.is_file()
-            && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                PICTURE_TYPES
-                    .iter()
-                    .any(|t| e.eq_ignore_ascii_case(t))
-            })
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| PICTURE_TYPES.iter().any(|t| e.eq_ignore_ascii_case(t)))
         {
             files.push(p.clone());
         }
@@ -356,9 +348,7 @@ pub fn start_batch(
     let items: Vec<(PathBuf, Option<Arc<FolderRule>>)> =
         files.into_iter().map(|f| (f, Some(rule.clone()))).collect();
     let accepted = app.start_batch_with(items, false);
-    crate::storage::log::info(&format!(
-        "context menu: queued {accepted} picture(s)"
-    ));
+    crate::storage::log::info(&format!("context menu: queued {accepted} picture(s)"));
     accepted
 }
 
