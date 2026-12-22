@@ -43,6 +43,22 @@ Uninstall from *Apps & features*, or run `uninstall.exe` in the install folder. 
 program, the start-with-Windows entry, the clipboard cache and the logs, and asks whether to keep
 your settings. Your images and the optimized copies are never deleted.
 
+### Beta builds
+
+Latest automated beta builds are published to the rolling [beta pre-release](https://github.com/dipenparmar12/mediacompact/releases/tag/beta) with stable direct URLs:
+
+- [MediaCompact-Setup-x64.exe](https://github.com/dipenparmar12/mediacompact/releases/download/beta/MediaCompact-Setup-x64.exe)
+- [MediaCompact-portable-x64.zip](https://github.com/dipenparmar12/mediacompact/releases/download/beta/MediaCompact-portable-x64.zip)
+- [SHA256SUMS.txt](https://github.com/dipenparmar12/mediacompact/releases/download/beta/SHA256SUMS.txt)
+
+Download and run the latest beta installer from PowerShell:
+
+```powershell
+$out = "$env:TEMP\MediaCompact-Setup-x64.exe"
+Invoke-WebRequest "https://github.com/dipenparmar12/mediacompact/releases/download/beta/MediaCompact-Setup-x64.exe" -OutFile $out
+Start-Process $out
+```
+
 ## How small should the copies be?
 
 *Settings -> Quality* offers plain choices (no JSON needed). Measured on eight real Windows

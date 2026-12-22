@@ -1,0 +1,102 @@
+name: Beta release (rolling)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - beta
+      - 'feat/**'
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beta-release
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run checks and package Windows x64
+        shell: pwsh
+        run: |
+          $targetDir = Join-Path $env:RUNNER_TEMP 'mc-beta'
+          ./scripts/build.ps1 -TargetDir $targetDir
+          ./scripts/package.ps1 -TargetDir $targetDir
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MediaCompact-Beta-Windows-x64
+          path: releases/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: MediaCompact-Beta-Windows-x64
+          path: releases
+      - name: Publish rolling beta release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          built_at="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          notes_file="$(mktemp)"
+          cat > "$notes_file" <<EOF
+          Automated rolling beta build from \`${GITHUB_REF_NAME}\` (\`${short_sha}\`) on ${built_at}.
+
+          ### Direct download links (always point to the latest beta)
+          - Installer: https://github.com/${GITHUB_REPOSITORY}/releases/download/beta/MediaCompact-Setup-x64.exe
+          - Portable ZIP: https://github.com/${GITHUB_REPOSITORY}/releases/download/beta/MediaCompact-portable-x64.zip
+          - Tray app: https://github.com/${GITHUB_REPOSITORY}/releases/download/beta/MediaCompact-x64.exe
+          - CLI: https://github.com/${GITHUB_REPOSITORY}/releases/download/beta/mediacompact.exe
+          - Checksums: https://github.com/${GITHUB_REPOSITORY}/releases/download/beta/SHA256SUMS.txt
+
+          ### SHA-256
+          \`\`\`
+          $(cat releases/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          assets=(
+            releases/MediaCompact-Setup-x64.exe
+            releases/MediaCompact-x64.exe
+            releases/mediacompact.exe
+            releases/MediaCompact-portable-x64.zip
+            releases/SHA256SUMS.txt
+          )
+
+          if gh release view beta --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/beta" \
+              -f sha="$GITHUB_SHA" \
+              -F force=true >/dev/null
+            gh release upload beta --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+            gh release edit beta --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --title "MediaCompact Beta" \
+              --notes-file "$notes_file"
+          else
+            gh release create beta --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --title "MediaCompact Beta" \
+              --notes-file "$notes_file" \
+              "${assets[@]}"
+          fi
