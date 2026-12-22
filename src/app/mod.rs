@@ -4,8 +4,11 @@
 
 pub mod clipboard;
 pub mod compress_ui;
+pub mod context_menu;
+pub mod context_ui;
 pub mod icon;
 pub mod picker;
+pub mod preview;
 pub mod progress_ui;
 pub mod rules;
 pub mod settings;
@@ -38,6 +41,7 @@ pub const WM_RELOADED: u32 = WM_APP + 3;
 pub const WM_EXIT: u32 = WM_APP + 4;
 pub const WM_BALLOON: u32 = WM_APP + 5;
 pub const WM_STATE: u32 = WM_APP + 6;
+pub const WM_CONTEXT_OPTIONS: u32 = WM_APP + 7;
 
 const BALLOON_MIN_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -55,6 +59,10 @@ struct BatchRun {
     reports: Vec<Report>,
     /// Show the summary box at the end (when the progress window is not open).
     show_result: bool,
+    /// True while `start_batch_with` is still adding files to the queue.
+    open: bool,
+    /// Files added by hand: when the run ends, settle what happens to the originals.
+    ask_originals: bool,
 }
 
 /// What the tray icon shows.
@@ -70,6 +78,9 @@ pub enum TrayState {
 }
 /// Areas paused until the user resumes, kept across restarts (data folder).
 const PAUSE_FILE: &str = "pause.json";
+
+/// Origin and settings a file was queued with, by `path_key`.
+type RetryInfo = std::collections::HashMap<String, (Origin, Option<Arc<FolderRule>>)>;
 
 pub struct App {
     pub engine: Arc<Engine>,
@@ -91,8 +102,17 @@ pub struct App {
     /// Compress Files and Folders batches still running: results so far and items left.
     batches: Mutex<std::collections::HashMap<u64, BatchRun>>,
     next_batch: AtomicU64,
+    /// Serialises adding batch files with Stop all, so a batch being added cannot slip past it.
+    batch_lock: Mutex<()>,
+    /// Bumped by Stop all; a batch started before it stops adding files.
+    batch_epoch: AtomicU64,
+    /// How each stopped, failed or skipped file was queued (origin and settings), so Retry runs
+    /// it the same way. Keyed by `path_key`; bounded.
+    retry_info: Mutex<RetryInfo>,
     /// A config file that failed validation at start: saving settings must back it up first.
     pub config_was_invalid: bool,
+    /// Paths from a context-menu "Compress with Options..." request, waiting for the UI thread.
+    pending_context: Mutex<Option<Vec<PathBuf>>>,
 }
 
 static APP: OnceLock<Arc<App>> = OnceLock::new();
@@ -180,11 +200,22 @@ impl App {
         );
     }
 
-    /// Applies a validated config: engine, queue bound, workers, watchers, start-with-Windows.
+    pub fn take_pending_context(&self) -> Option<Vec<PathBuf>> {
+        self.pending_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Applies a validated config: engine, queue bound, workers, watchers, start-with-Windows,
+    /// and the Explorer context menu entries (removed when turned off).
     pub fn apply_config(self: &Arc<Self>, cfg: Config) {
         self.queue.set_limit(cfg.resources.queue_limit as usize);
         let want = cfg.resources.workers as usize;
         let startup_wanted = cfg.startup;
+        if let Err(e) = context_menu::apply(&cfg) {
+            log::warn(&format!("context menu not updated: {e}"));
+        }
         self.engine.set_config(cfg);
         while self.dispatchers.load(Ordering::Relaxed) < want {
             self.dispatchers.fetch_add(1, Ordering::Relaxed);
@@ -369,27 +400,77 @@ impl App {
         items: Vec<(PathBuf, Option<Arc<FolderRule>>)>,
         show_result: bool,
     ) -> usize {
+        self.queue_batch(items, show_result, false)
+    }
+    /// Queues files the user added by hand (dropped on the progress window, picked with Compress
+    /// Files). Nothing is changed while compressing; when the run ends the user is asked what to
+    /// do with the originals, or the saved choice (`drop_originals`) is applied.
+    pub fn start_batch_asking(&self, paths: Vec<PathBuf>, show_result: bool) -> usize {
+        let items = paths.into_iter().map(|p| (p, None)).collect();
+        self.queue_batch(items, show_result, true)
+    }
+    fn queue_batch(
+        &self,
+        items: Vec<(PathBuf, Option<Arc<FolderRule>>)>,
+        show_result: bool,
+        ask_originals: bool,
+    ) -> usize {
         let id = self.next_batch.fetch_add(1, Ordering::Relaxed) + 1;
+        if items.is_empty() {
+            return 0;
+        }
+        let epoch = self.batch_epoch.load(Ordering::Relaxed);
+        self.batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                BatchRun {
+                    left: 0,
+                    reports: Vec::new(),
+                    show_result,
+                    open: true,
+                    ask_originals,
+                },
+            );
         let mut accepted = 0;
         for (p, rule) in items {
+            // Adding one file and Stop all never overlap, so Stop all either removes this job
+            // from the queue or the next pass sees the new epoch and stops adding.
+            let adding = self.batch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.batch_epoch.load(Ordering::Relaxed) != epoch {
+                break;
+            }
+            {
+                let mut batches = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(run) = batches.get_mut(&id) else {
+                    break;
+                };
+                // Count the item before pushing: a fast worker may finish it immediately.
+                run.left += 1;
+            }
             let mut job = Job::new(p, Origin::Batch { id }, Duration::ZERO);
             job.rule = rule;
             if self.queue.push(job) == Push::Queued {
                 accepted += 1;
+            } else {
+                let mut batches = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(run) = batches.get_mut(&id) {
+                    run.left = run.left.saturating_sub(1);
+                }
             }
+            drop(adding);
         }
-        if accepted > 0 {
-            self.batches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    id,
-                    BatchRun {
-                        left: accepted,
-                        reports: Vec::new(),
-                        show_result,
-                    },
-                );
+        {
+            let mut batches = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(run) = batches.get_mut(&id) {
+                run.open = false;
+            }
+            let finished = batches.get(&id).is_some_and(|r| r.left == 0);
+            drop(batches);
+            if finished {
+                self.batch_item_done(id, None);
+            }
         }
         self.post(WM_STATE);
         accepted
@@ -407,23 +488,29 @@ impl App {
             if let Some(r) = report {
                 run.reports.push(r.clone());
             }
-            if run.left > 0 {
+            if run.left > 0 || run.open {
                 return;
             }
             batches.remove(&id)
         };
-        if let Some(run) = finished
-            && run.show_result
-            && !run.reports.is_empty()
-            && !progress_ui::is_open()
-        {
-            std::thread::spawn(move || {
-                win::info(
-                    std::ptr::null_mut(),
-                    &summarize(&run.reports),
-                    "MediaCompact",
-                );
-            });
+        if let Some(run) = finished {
+            let summary = (run.show_result && !run.reports.is_empty() && !progress_ui::is_open())
+                .then(|| summarize(&run.reports));
+            let items = if run.ask_originals {
+                originals_of(&run.reports)
+            } else {
+                Vec::new()
+            };
+            if summary.is_some() || !items.is_empty() {
+                std::thread::spawn(move || {
+                    if let Some(text) = summary {
+                        win::info(std::ptr::null_mut(), &text, "MediaCompact");
+                    }
+                    if !items.is_empty() {
+                        settle_originals(items);
+                    }
+                });
+            }
         }
     }
 
@@ -446,11 +533,43 @@ impl App {
     pub fn stop_running(&self, paths: &[PathBuf]) {
         for p in paths {
             self.progress.stop_requested(p);
-            self.engine.cancel(p);
+            // A file the queue no longer knows has finished: a stop for it would only linger.
+            if self.queue.contains(p) {
+                self.engine.cancel(p);
+            }
         }
         self.post(WM_STATE);
     }
-
+    /// Runs finished rows again (`ids` are their rows, `paths` their files; a skipped one is
+    /// forced). Each file keeps the origin and settings it had; the batch totals are kept.
+    pub fn retry(&self, ids: &[u64], paths: &[(PathBuf, bool)]) -> usize {
+        self.progress.reopen(ids);
+        let mut queued = 0;
+        let mut plain = Vec::new();
+        for (p, force) in paths {
+            let known = self
+                .retry_info
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&crate::queue::path_key(p));
+            let Some((origin, rule)) = known else {
+                plain.push(p.clone());
+                continue;
+            };
+            let mut job = Job::new(p.clone(), origin, Duration::ZERO);
+            job.rule = rule;
+            job.force = *force;
+            if self.queue.push(job) == Push::Queued {
+                queued += 1;
+            }
+        }
+        if !plain.is_empty() {
+            queued += self.start_batch(plain, false, None);
+        }
+        self.progress.reopen_done();
+        self.post(WM_STATE);
+        queued
+    }
     /// Stops the given running items and takes them off the list once they have stopped.
     pub fn remove_running(&self, paths: &[PathBuf]) {
         for p in paths {
@@ -462,16 +581,30 @@ impl App {
 
     /// Stops everything: removes all waiting items and stops the running ones. Watching goes on.
     pub fn stop_all(&self) {
-        let jobs = self.queue.clear_waiting();
-        self.removed_jobs(&jobs);
-        let running: Vec<PathBuf> = self
-            .progress
-            .snapshot()
-            .items
-            .into_iter()
-            .filter(|i| i.is_running())
-            .map(|i| i.path)
-            .collect();
+        let (jobs, running): (Vec<Job>, Vec<PathBuf>) = {
+            // Stop batches that are still adding files: bumping the epoch makes their loop
+            // quit, and holding the lock keeps one file from slipping in after the clear.
+            let _adding = self.batch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.batch_epoch.fetch_add(1, Ordering::Relaxed);
+            let jobs = self.queue.clear_waiting();
+            self.removed_jobs(&jobs);
+            let running = self
+                .progress
+                .snapshot()
+                .items
+                .into_iter()
+                .filter(|i| i.is_running())
+                .map(|i| i.path)
+                .collect::<Vec<PathBuf>>();
+            // A job a worker has just taken may not show as running yet: stop those too.
+            let mut running = running;
+            for p in self.queue.in_flight_paths() {
+                if !running.iter().any(|r| crate::queue::same_path(r, &p)) {
+                    running.push(p);
+                }
+            }
+            (jobs, running)
+        };
         self.stop_running(&running);
         log::info(&format!(
             "stopped by the user: {} waiting removed, {} running stopped",
@@ -580,9 +713,136 @@ pub fn summarize(reports: &[Report]) -> String {
     text
 }
 
+/// An original with the hashes saved for it, and its smaller copy with its own.
+type OriginalPair = (PathBuf, String, PathBuf, String);
+
+/// Every verified result whose original can be checked against its copy and moved.
+fn originals_of(reports: &[Report]) -> Vec<OriginalPair> {
+    reports
+        .iter()
+        .filter(|r| r.status == "compressed" && r.verified && !r.dry_run)
+        .filter_map(|r| {
+            let (src, out) = (PathBuf::from(&r.source), PathBuf::from(r.output.as_ref()?));
+            (!crate::queue::same_path(&src, &out)).then_some(())?;
+            Some((src, r.source_hash.clone()?, out, r.output_hash.clone()?))
+        })
+        .collect()
+}
+
+/// Applies the saved choice for the originals of a run, or asks.
+fn settle_originals(items: Vec<OriginalPair>) {
+    let Some(app) = APP.get() else {
+        return;
+    };
+    match app.engine.config().drop_originals {
+        config::DropOriginals::Keep => {}
+        config::DropOriginals::RecycleBin => {
+            let (done, failed) = move_to_bin(app, &items);
+            log::info(&format!(
+                "originals moved to the Recycle Bin: {done} done, {} kept",
+                failed.len()
+            ));
+        }
+        config::DropOriginals::Ask => ask_originals(app, &items),
+    }
+}
+
+/// Moves originals to the Recycle Bin after the engine checks each pair. Returns how many were
+/// moved and why the others stayed.
+fn move_to_bin(app: &Arc<App>, items: &[OriginalPair]) -> (usize, Vec<String>) {
+    let (mut done, mut failed) = (0, Vec::new());
+    for (src, sh, out, oh) in items {
+        match app.engine.recycle_original(src, sh, out, oh) {
+            Ok(()) => done += 1,
+            Err(e) => failed.push(format!(
+                "{}: {e}",
+                src.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            )),
+        }
+    }
+    progress_ui::refresh_if_open();
+    (done, failed)
+}
+
+/// Asks what to do with the originals; the safe answer (keep both) is the default button.
+fn ask_originals(app: &Arc<App>, items: &[OriginalPair]) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDNO, MB_DEFBUTTON2, MB_YESNOCANCEL};
+    let none = std::ptr::null_mut();
+    let n = items.len();
+    let s = if n == 1 { "" } else { "s" };
+    let bytes: u64 = items
+        .iter()
+        .filter_map(|i| std::fs::metadata(&i.0).ok())
+        .map(|m| m.len())
+        .sum();
+    let text = format!(
+        "{n} picture{s} compressed. Nothing was changed: the smaller cop{} saved next to the original{s}.\n\nWhat should happen to the {n} original{s} ({})?\n\nYes: move the original{s} to the Recycle Bin (you can restore {})\nNo: keep both the original{s} and the smaller cop{}\nCancel: decide later",
+        if n == 1 { "y is" } else { "ies are" },
+        win::human(bytes),
+        if n == 1 { "it" } else { "them" },
+        if n == 1 { "y" } else { "ies" },
+    );
+    let flags = MB_YESNOCANCEL | MB_DEFBUTTON2 | win::MB_ICONQUESTION | win::MB_SETFOREGROUND;
+    let answer = win::message_box(none, &text, "MediaCompact: originals", flags);
+    let choice = if answer == win::IDYES {
+        let (done, failed) = move_to_bin(app, items);
+        let mut msg = format!(
+            "Moved {done} original{} to the Recycle Bin.",
+            if done == 1 { "" } else { "s" }
+        );
+        if !failed.is_empty() {
+            msg += &format!(
+                "\n\nKept in place because they could not be checked or moved:\n{}",
+                failed
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+        win::info(none, &msg, "MediaCompact: originals");
+        config::DropOriginals::RecycleBin
+    } else if answer == IDNO {
+        config::DropOriginals::Keep
+    } else {
+        return; // Cancel: decide later
+    };
+    let what = if choice == config::DropOriginals::RecycleBin {
+        "move the originals to the Recycle Bin"
+    } else {
+        "keep the originals"
+    };
+    let text = format!(
+        "Do this every time, without asking?\n\nFrom now on MediaCompact will {what} after pictures you add yourself. You can change this in Settings."
+    );
+    if win::ask(none, &text, "MediaCompact: originals") {
+        let mut cfg = (*app.engine.config()).clone();
+        cfg.drop_originals = choice;
+        match cfg.validate().and_then(|()| cfg.save(&app.cfg_path)) {
+            Ok(()) => app.apply_config(cfg),
+            Err(e) => log::warn(&format!("could not save the choice: {e}")),
+        }
+    }
+}
+
 fn on_job_done(app: &Arc<App>, job: &Job, rep: &Report) {
     let attention_before = app.progress.attention();
     app.progress.finished(&job.path, rep);
+    {
+        let key = crate::queue::path_key(&job.path);
+        let mut info = app.retry_info.lock().unwrap_or_else(|e| e.into_inner());
+        if rep.status == "compressed" {
+            info.remove(&key);
+        } else {
+            if info.len() >= 5000 {
+                info.clear();
+            }
+            info.insert(key, (job.origin.clone(), job.rule.clone()));
+        }
+    }
     let attention_tripped = !attention_before && app.progress.attention();
     if let Origin::Batch { id } = job.origin {
         app.batch_item_done(id, Some(rep));
@@ -809,6 +1069,35 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
                 ..Resp::ok()
             }
         }
+        Req::Context {
+            action,
+            paths,
+            recursive,
+        } => match action.as_str() {
+            "options" => {
+                *app.pending_context
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(paths);
+                app.post(WM_CONTEXT_OPTIONS);
+                Resp::ok()
+            }
+            "compress" | "folder" => {
+                let cfg = app.engine.config();
+                let rec = recursive.unwrap_or(cfg.context_menu.recursive_folders);
+                let rule = context_menu::quick_rule(&cfg);
+                let accepted = context_menu::start_batch(app, &paths, rec, rule);
+                app.post(WM_STATE);
+                if accepted == 0 {
+                    Resp::err("No supported pictures were found in the selected items")
+                } else {
+                    Resp {
+                        message: Some(format!("queued {accepted} picture(s)")),
+                        ..Resp::ok()
+                    }
+                }
+            }
+            other => Resp::err(format!("unknown context action {other:?}")),
+        },
         Req::CacheClean => Resp::with_clean(&app.engine.maintenance()),
         Req::Reload => match app.reload_from_disk() {
             Ok(()) => Resp::ok(),
@@ -817,6 +1106,13 @@ fn handle_ipc(app: &Arc<App>, req: Req) -> Resp {
         Req::Settings => {
             app.post(WM_SETTINGS);
             Resp::ok()
+        }
+        Req::StopAll => {
+            app.stop_all();
+            Resp {
+                message: Some("stopped all compression".into()),
+                ..Resp::ok()
+            }
         }
         Req::Exit => {
             app.post(WM_EXIT);
@@ -931,7 +1227,11 @@ pub fn run_tray() -> i32 {
         progress: Arc::new(Tracker::new()),
         batches: Mutex::new(std::collections::HashMap::new()),
         next_batch: AtomicU64::new(0),
+        batch_lock: Mutex::new(()),
+        batch_epoch: AtomicU64::new(0),
+        retry_info: Mutex::new(RetryInfo::new()),
         config_was_invalid: invalid.is_some(),
+        pending_context: Mutex::new(None),
     });
     let _ = APP.set(app.clone());
     app.restore_pauses();

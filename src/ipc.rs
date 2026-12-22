@@ -78,6 +78,16 @@ pub enum Req {
         dry_run: bool,
     },
     CacheClean,
+    /// Stop every running picture and remove the waiting ones (watching goes on).
+    StopAll,
+    /// Windows Explorer context menu action: `compress` (quick profile), `options` (open the
+    /// options dialog) or `folder` (compress the pictures in folders).
+    Context {
+        action: String,
+        paths: Vec<PathBuf>,
+        #[serde(default)]
+        recursive: Option<bool>,
+    },
     /// Reload the config file after an external edit.
     Reload,
     /// Open the settings window.

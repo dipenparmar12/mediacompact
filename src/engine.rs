@@ -16,6 +16,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// File still locked or changing: wait 0.5 s, 1, 2, 4, 8, 16 s, then give up.
 const MAX_BUSY_RETRIES: u32 = 6;
 const STABLE_WAIT: Duration = Duration::from_millis(300);
+/// The most memory a worker is given on its own for a big file.
+const MAX_AUTO_MEMORY_MB: u64 = 8192;
 const MAX_RESOURCE_DELAY: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Default)]
@@ -25,7 +27,9 @@ pub struct Overrides {
     pub effort: Option<Effort>,
     pub out_dir: Option<PathBuf>,
     pub dry_run: bool,
-    /// Also process files whose name already says "compressed".
+    /// Run anyway, for this file only: also files whose name already says "compressed", files
+    /// already processed, files over the size or picture-size limits (whatever the global setting
+    /// says), and when the computer is busy or low on RAM.
     pub force: bool,
     /// Quality to give up in reduced-quality mode (1-90).
     pub reduction: Option<u32>,
@@ -99,7 +103,7 @@ pub struct Engine {
     handled: Mutex<std::collections::HashSet<u64>>,
     /// Files the user stopped before their worker started (waiting for a free slot, for the file
     /// to settle, or between retries). Their job ends as "cancelled" at the next check.
-    stops: Mutex<std::collections::HashSet<PathBuf>>,
+    stops: Mutex<std::collections::HashSet<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -157,7 +161,7 @@ impl Engine {
         if self.registry.cancel(path) {
             return true;
         }
-        lock(&self.stops).insert(path.to_path_buf());
+        lock(&self.stops).insert(crate::queue::path_key(path));
         // Wake jobs waiting for a slot, so a stopped one leaves without waiting its turn.
         let _g = lock(&self.slots.in_use);
         self.slots.cv.notify_all();
@@ -166,14 +170,20 @@ impl Engine {
 
     /// A file was queued again: an old stop request for it no longer applies.
     pub fn forget_stop(&self, path: &Path) {
-        lock(&self.stops).remove(path);
+        lock(&self.stops).remove(&crate::queue::path_key(path));
+        self.registry.forget(path);
     }
 
     fn take_stop(&self, path: &Path) -> bool {
-        lock(&self.stops).remove(path)
+        lock(&self.stops).remove(&crate::queue::path_key(path))
+    }
+    /// A stop for this file is waiting to be taken.
+    fn has_stop(&self, path: &Path) -> bool {
+        lock(&self.stops).contains(&crate::queue::path_key(path))
     }
 
     fn stopped(&self, job: &Job) -> Outcome {
+        self.registry.forget(&job.path);
         self.finish(
             job,
             Report::with(&job.path, "cancelled", "stopped by you"),
@@ -201,17 +211,86 @@ impl Engine {
         lock(&self.suspended).clone()
     }
 
-    /// Waits for a free worker slot. `None` if the user stopped `path` meanwhile.
+    /// Waits for a free worker slot. The configured limit is capped by the resource governor,
+    /// so several workers only run at once when the computer has RAM and CPU headroom.
+    /// Returns `None` if the user stopped `path` meanwhile.
     fn acquire(&self, path: &Path) -> Option<SlotGuard<'_>> {
         let mut n = lock(&self.slots.in_use);
-        while *n >= self.config().resources.workers as usize {
-            if lock(&self.stops).contains(path) {
+        loop {
+            if self.has_stop(path) {
                 return None;
             }
-            n = self.slots.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+            if *n == 0 {
+                *n = 1;
+                return Some(SlotGuard(&self.slots));
+            }
+            let cfg = self.config();
+            let configured = cfg.resources.workers.max(1) as usize;
+            let limit = if *n < configured && configured > 1 {
+                resources::live_parallel_limit(&cfg).min(configured)
+            } else {
+                configured
+            };
+            if *n < limit {
+                *n += 1;
+                return Some(SlotGuard(&self.slots));
+            }
+            // A timeout, not a plain wait: a stop that arrives between the check and the wait
+            // must not leave this job asleep.
+            n = self
+                .slots
+                .cv
+                .wait_timeout(n, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        *n += 1;
-        Some(SlotGuard(&self.slots))
+    }
+
+    /// Moves a verified original to the Recycle Bin. Both files are checked against the hashes
+    /// the worker reported first, so a changed file is never removed.
+    pub fn recycle_original(
+        &self,
+        source: &Path,
+        source_hash: &str,
+        optimized: &Path,
+        output_hash: &str,
+    ) -> Result<(), String> {
+        crate::storage::archive::recycle_verified(source, source_hash, optimized, output_hash)
+            .map_err(|e| e.to_string())?;
+        log::info(&format!(
+            "original moved to the Recycle Bin: {}",
+            source.display()
+        ));
+        Ok(())
+    }
+
+    /// Replaces a verified original with its verified smaller copy and removes the now-duplicate
+    /// copy. Both files are checked against the worker's hashes first.
+    pub fn replace_original(
+        &self,
+        source: &Path,
+        source_hash: &str,
+        optimized: &Path,
+        output_hash: &str,
+    ) -> Result<(), String> {
+        crate::storage::archive::replace_verified(source, source_hash, optimized, output_hash)
+            .map_err(|e| e.to_string())?;
+        if !source
+            .as_os_str()
+            .eq_ignore_ascii_case(optimized.as_os_str())
+        {
+            let _ = std::fs::remove_file(optimized);
+        }
+        {
+            let mut idx = lock(&self.index);
+            idx.forget_output(optimized);
+            let _ = idx.save();
+        }
+        log::info(&format!(
+            "original replaced with its smaller copy: {}",
+            source.display()
+        ));
+        Ok(())
     }
 
     fn effective(&self, job: &Job, ov: &Overrides) -> (Config, Option<crate::config::FolderRule>) {
@@ -224,6 +303,11 @@ impl Engine {
         let mut cfg = rule
             .as_ref()
             .map_or_else(|| (*base).clone(), |r| r.apply(&base));
+        if !matches!(job.origin, Origin::Clipboard { .. }) && (rule.is_none() || ov.force) {
+            // A rule's own limits (if any) were kept by `apply`; a forced run lifts them too.
+            cfg.eligibility.limit_files &= !ov.force;
+            cfg = cfg.for_files();
+        }
         cfg.format = ov.format.unwrap_or(cfg.format);
         cfg.mode = ov.mode.unwrap_or(cfg.mode);
         if let Some(r) = ov.reduction {
@@ -261,7 +345,12 @@ impl Engine {
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Outcome::Done(Report::with(&path, "skipped", "source no longer exists"));
+                // Through `finish`, so the progress row and the batch are told it ended.
+                return self.finish(
+                    job,
+                    Report::with(&path, "skipped", "source no longer exists"),
+                    None,
+                );
             }
             Err(e) => return self.busy(job, format!("cannot read source: {e}"), None),
         };
@@ -305,19 +394,24 @@ impl Engine {
             );
         }
         if !meta.is_file() {
-            return Outcome::Done(Report::with(&path, "skipped", "not a regular file"));
+            return self.finish(
+                job,
+                Report::with(&path, "skipped", "not a regular file"),
+                None,
+            );
         }
-        if let Some(e) =
-            lock(&self.index).by_identity(&path, &ident, &fp, !job.origin.is_explicit())
-        {
-            // Asked for explicitly and the copy was deleted since: make it again. Forcing also
-            // overrides an earlier "skipped" record (for example one made because of the name).
-            let output_gone = e.status == "compressed"
-                && e.out.as_deref().is_some_and(|o| !Path::new(o).exists());
-            let forced_over_skip = ov.force && e.status != "compressed";
-            if !forced_over_skip && (!job.origin.is_explicit() || !output_gone) {
-                return Outcome::Done(Report::with(&path, "skipped", already(e)));
-            }
+        // The index lock is released before `finish`, which takes it again.
+        let known = lock(&self.index)
+            .by_identity(&path, &ident, &fp, !job.origin.is_explicit())
+            .and_then(|e| {
+                // Asked for explicitly and the copy was deleted since: make it again. Forcing
+                // (a retry) overrides any earlier record, skipped or compressed.
+                let output_gone = e.status == "compressed"
+                    && e.out.as_deref().is_some_and(|o| !Path::new(o).exists());
+                (!ov.force && (!job.origin.is_explicit() || !output_gone)).then(|| already(e))
+            });
+        if let Some(why) = known {
+            return self.finish(job, Report::with(&path, "skipped", why), None);
         }
         let dest = if is_clip {
             self.cache_dir()
@@ -327,11 +421,27 @@ impl Engine {
 
         // Resource governor, at the job boundary.
         let need_mb = meta.len().saturating_mul(2) / (1024 * 1024) + 1;
-        match resources::decide(&cfg, &resources::snapshot(&dest), need_mb) {
+        let snapshot = resources::snapshot(&dest);
+        let decision = match resources::decide(&cfg, &snapshot, need_mb) {
+            // The user chose to run this one now: a busy or low-RAM computer does not hold it back.
+            Decision::Defer(_) if ov.force => Decision::Go { eco: false },
+            d => d,
+        };
+        match decision {
             Decision::Go { eco } => {
                 *lock(&self.suspended) = None;
                 if eco {
                     cfg.effort = Effort::Eco;
+                }
+                // A big picture needs more than the usual memory budget: give this worker the
+                // RAM that is free (its share of it), instead of refusing the file.
+                if !is_clip && !cfg.eligibility.limit_files {
+                    let share = snapshot
+                        .free_ram_mb
+                        .saturating_sub(u64::from(cfg.resources.min_free_ram_mb))
+                        / u64::from(cfg.resources.workers.max(1));
+                    let room = u32::try_from(share.min(MAX_AUTO_MEMORY_MB)).unwrap_or(u32::MAX);
+                    cfg.resources.memory_mb = cfg.resources.memory_mb.max(room);
                 }
             }
             Decision::Defer(r) => return self.resources_retry(job, r, false),
@@ -350,6 +460,9 @@ impl Engine {
             .is_none_or(|age| age < Duration::from_secs(2));
         if matches!(job.origin, Origin::Folder(_)) && fresh {
             std::thread::sleep(STABLE_WAIT);
+            if self.take_stop(&path) {
+                return self.stopped(job);
+            }
             match std::fs::symlink_metadata(&path) {
                 Ok(m2) if index::identity(&m2) == ident => {}
                 _ => return self.busy(job, "file is still changing".into(), basis),
@@ -362,15 +475,17 @@ impl Engine {
         };
         let (own, dup) = {
             let idx = lock(&self.index);
-            // The same bytes were processed before, but an explicit request may redo it when the
-            // copy is gone.
+            // The same bytes were processed before. A forced run, or a file the user added from
+            // another place (a copy), is compressed anyway; so is one whose copy is gone.
             let redo = |e: &&Entry| {
-                job.origin.is_explicit()
-                    && e.status == "compressed"
-                    && e.out.as_deref().is_some_and(|o| !Path::new(o).exists())
+                ov.force
+                    || (job.origin.is_explicit()
+                        && (!crate::queue::same_path(Path::new(&e.src), &path)
+                            || (e.status == "compressed"
+                                && e.out.as_deref().is_some_and(|o| !Path::new(o).exists()))))
             };
             (
-                idx.is_own_output(&hash),
+                idx.is_own_output(&hash) && !ov.force,
                 idx.by_hash(&hash, &fp).filter(|e| !redo(e)).cloned(),
             )
         };
@@ -632,10 +747,28 @@ impl Engine {
     pub fn dispatch(self: &Arc<Self>, queue: &Arc<Queue>) {
         while let Some(work) = queue.pop() {
             match work {
-                Work::Job(mut job) => match self.run_job(&mut job, &Overrides::default()) {
-                    Outcome::Done(_) => queue.finish(&job.path),
-                    Outcome::Retry { delay, .. } => queue.requeue(job, delay),
-                },
+                Work::Job(mut job) => {
+                    let ov = Overrides {
+                        force: job.force,
+                        ..Overrides::default()
+                    };
+                    match self.run_job(&mut job, &ov) {
+                        Outcome::Done(_) => {
+                            self.forget_stop(&job.path); // a stop that came too late is over
+                            queue.finish(&job.path);
+                        }
+                        Outcome::Retry { delay, .. } => {
+                            // Stopped while it was being retried: it ends now, not after the
+                            // back-off, and is never put back in the queue.
+                            if self.take_stop(&job.path) {
+                                let _ = self.stopped(&job);
+                                queue.finish(&job.path);
+                            } else {
+                                queue.requeue(job, delay);
+                            }
+                        }
+                    }
+                }
                 Work::Reconcile(rules) => self.reconcile(queue, rules),
             }
         }

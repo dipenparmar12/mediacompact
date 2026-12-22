@@ -14,7 +14,7 @@ no account, and no background service other than the tray app itself.
   identical is thrown away.
 - **Small.** About 2.5 MB per program, about 12 MB of memory while idle (2 MB after the settings window has been closed), no CPU use while idle
   (measurements in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
-- **Careful with your machine.** One worker at a time, at below-normal priority, in a separate
+- **Careful with your machine.** Two workers by default, at below-normal priority, in a separate
   process with a memory limit and a timeout. It waits when RAM, CPU or disk space are low.
 
 A picture whose name already says "compressed" (or "_reduced", "_ai_optimized", or any word from your
@@ -42,6 +42,22 @@ Not code-signed, so Windows SmartScreen may warn on first run. Verify the SHA-25
 Uninstall from *Apps & features*, or run `uninstall.exe` in the install folder. It removes the
 program, the start-with-Windows entry, the clipboard cache and the logs, and asks whether to keep
 your settings. Your images and the optimized copies are never deleted.
+
+### Beta builds
+
+Latest automated beta builds are published to the rolling [beta pre-release](https://github.com/dipenparmar12/mediacompact/releases/tag/beta) with stable direct URLs:
+
+- [MediaCompact-Setup-x64.exe](https://github.com/dipenparmar12/mediacompact/releases/download/beta/MediaCompact-Setup-x64.exe)
+- [MediaCompact-portable-x64.zip](https://github.com/dipenparmar12/mediacompact/releases/download/beta/MediaCompact-portable-x64.zip)
+- [SHA256SUMS.txt](https://github.com/dipenparmar12/mediacompact/releases/download/beta/SHA256SUMS.txt)
+
+Download and run the latest beta installer from PowerShell:
+
+```powershell
+$out = "$env:TEMP\MediaCompact-Setup-x64.exe"
+Invoke-WebRequest "https://github.com/dipenparmar12/mediacompact/releases/download/beta/MediaCompact-Setup-x64.exe" -OutFile $out
+Start-Process $out
+```
 
 ## How small should the copies be?
 
@@ -196,6 +212,7 @@ mediacompact compress shot.png                # writes shot_compressed.png besid
 mediacompact compress shot.png --json --dry-run
 mediacompact batch D:\Screenshots --recursive --output D:\Optimized
 mediacompact status | pause | resume | stop
+mediacompact stop-all                         # stop all running and waiting pictures; the tray app keeps running
 mediacompact pause --minutes 5                # resumes by itself after 5 minutes
 mediacompact pause --until resume --only clipboard   # also: --only folders | batches
 mediacompact resume --only clipboard
@@ -234,8 +251,8 @@ Modes: **Strict lossless** (default), **Pixel lossless** (may drop safe metadata
 internal representation), **Reduced** (lossy, `reduction_percent` 1-90, output named `_reduced`; needs
 about 32 bytes of memory per pixel, so raise the memory limit to 512 MB or more for 4K images),
 **AI optimized** (opt-in, *not lossless*: shrinks the long edge to
-1568 px by default, output named `_ai_optimized`). Effort: **Eco** (default; tries one format),
-**Balanced** and **Maximum** (compare PNG and WebP one after the other).
+1568 px by default, output named `_ai_optimized`). Effort: **Fast** (tries one format),
+**Balanced** (default) and **Maximum** (compare PNG and WebP one after the other).
 
 Not implemented: TIFF, SVG, AVIF, JPEG XL, GIF/APNG optimization, audio/video, lossy re-encoding
 of any kind outside the Reduced and AI modes. GIF and APNG are skipped because frame and timing verification is not

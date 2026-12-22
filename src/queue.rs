@@ -8,7 +8,7 @@
 //!   them, until a set time, until the app restarts, or until the user resumes. Held jobs stay
 //!   queued; a timed pause ends by itself the moment its time passes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -47,6 +47,17 @@ pub enum QueueEvent {
 
 pub type Observer = std::sync::Arc<dyn Fn(QueueEvent) + Send + Sync>;
 
+/// Windows paths differ only by case and by a `\\?\` prefix: one key per file, used wherever
+/// paths are compared (queue, engine, worker registry, progress rows).
+pub fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.replace('/', "\\").to_lowercase()
+}
+/// True if both paths name the same Windows file (see `path_key`).
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || path_key(a) == path_key(b)
+}
 /// Batch jobs the user picked are not subject to the event queue's bound, only to this cap.
 pub const MAX_BATCH_ITEMS: usize = 100_000;
 
@@ -122,6 +133,8 @@ pub struct Job {
     /// The settings a Compress Folder batch chose for this job (quality, file type, where copies
     /// go, what happens to the original). `None`: the watched folder's rule, or the defaults.
     pub rule: Option<std::sync::Arc<crate::config::FolderRule>>,
+    /// Run even if the file looks already done (a retry of a skipped item).
+    pub force: bool,
 }
 
 impl Job {
@@ -134,6 +147,7 @@ impl Job {
             busy: 0,
             rank: 0,
             rule: None,
+            force: false,
         }
     }
 }
@@ -154,9 +168,10 @@ pub enum Work {
 #[derive(Default)]
 struct State {
     items: Vec<Job>,
-    in_flight: HashSet<PathBuf>,
+    /// Jobs a worker took, by `path_key`.
+    in_flight: HashMap<String, PathBuf>,
     /// Events that arrived for a path while it was being processed.
-    redo: HashMap<PathBuf, Job>,
+    redo: HashMap<String, Job>,
     /// Active pause per area, indexed by `Area::idx`.
     holds: [Option<Hold>; 3],
     shutdown: bool,
@@ -258,14 +273,15 @@ impl Queue {
 
     fn push_inner(&self, mut job: Job) -> (Push, Option<QueueEvent>) {
         let mut s = self.lock();
-        if let Some(existing) = s.items.iter_mut().find(|j| j.path == job.path) {
+        if let Some(existing) = s.items.iter_mut().find(|j| same_path(&j.path, &job.path)) {
             existing.not_before = existing.not_before.max(job.not_before);
             s.coalesced += 1;
             self.cv.notify_all();
             return (Push::Coalesced, None);
         }
-        if s.in_flight.contains(&job.path) {
-            s.redo.insert(job.path.clone(), job);
+        if s.in_flight.contains_key(&path_key(&job.path)) {
+            let key = path_key(&job.path);
+            s.redo.insert(key, job);
             s.coalesced += 1;
             return (Push::Coalesced, None);
         }
@@ -304,7 +320,7 @@ impl Queue {
         let path = job.path.clone();
         {
             let mut s = self.lock();
-            s.in_flight.remove(&job.path);
+            s.in_flight.remove(&path_key(&job.path));
             job.not_before = Instant::now() + delay;
             s.items.push(job);
             self.cv.notify_all();
@@ -316,8 +332,8 @@ impl Queue {
     pub fn finish(&self, path: &Path) {
         let event = {
             let mut s = self.lock();
-            s.in_flight.remove(path);
-            let event = s.redo.remove(path).map(|job| {
+            s.in_flight.remove(&path_key(path));
+            let event = s.redo.remove(&path_key(path)).map(|job| {
                 let e = QueueEvent::Queued(job.path.clone(), Area::of(&job.origin));
                 s.items.push(job);
                 e
@@ -335,14 +351,14 @@ impl Queue {
             let mut removed = Vec::new();
             let mut i = 0;
             while i < s.items.len() {
-                if paths.contains(&s.items[i].path) {
+                if paths.iter().any(|p| same_path(p, &s.items[i].path)) {
                     removed.push(s.items.remove(i));
                 } else {
                     i += 1;
                 }
             }
             for p in paths {
-                if let Some(j) = s.redo.remove(p) {
+                if let Some(j) = s.redo.remove(&path_key(p)) {
                     removed.push(j);
                 }
             }
@@ -365,7 +381,7 @@ impl Queue {
             s.items
                 .iter()
                 .map(|j| j.path.clone())
-                .chain(s.redo.keys().cloned())
+                .chain(s.redo.values().map(|j| j.path.clone()))
                 .collect()
         };
         self.remove(&paths)
@@ -389,7 +405,7 @@ impl Queue {
             .fold((0i64, 0i64), |(lo, hi), j| (lo.min(j.rank), hi.max(j.rank)));
         // Keep the chosen items in their current run order.
         let mut chosen: Vec<usize> = (0..s.items.len())
-            .filter(|&i| paths.contains(&s.items[i].path))
+            .filter(|&i| paths.iter().any(|p| same_path(p, &s.items[i].path)))
             .collect();
         chosen.sort_by_key(|&i| (s.items[i].rank, s.items[i].not_before));
         let n = chosen.len() as i64;
@@ -407,6 +423,18 @@ impl Queue {
         self.cv.notify_all();
     }
 
+    /// True if the file is waiting, being processed, or queued to run again.
+    pub fn contains(&self, path: &Path) -> bool {
+        let s = self.lock();
+        let key = path_key(path);
+        s.in_flight.contains_key(&key)
+            || s.redo.contains_key(&key)
+            || s.items.iter().any(|j| same_path(&j.path, path))
+    }
+    /// Files a worker has taken and not yet finished.
+    pub fn in_flight_paths(&self) -> Vec<PathBuf> {
+        self.lock().in_flight.values().cloned().collect()
+    }
     /// Waiting items in the order they will run (paused areas included).
     pub fn waiting(&self) -> Vec<(PathBuf, Origin)> {
         let s = self.lock();
@@ -452,7 +480,7 @@ impl Queue {
                 .map(|(i, _)| i);
             if let Some(i) = due {
                 let job = s.items.remove(i);
-                s.in_flight.insert(job.path.clone());
+                s.in_flight.insert(path_key(&job.path), job.path.clone());
                 return Some(Work::Job(job));
             }
             if s.items.is_empty() && !s.overflow.is_empty() && !s.held(Area::Folders) {

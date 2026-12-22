@@ -18,13 +18,13 @@ fn temp(name: &str) -> PathBuf {
 const PRD_DEFAULT_JSON: &str = r#"{
   "schema_version": 1,
   "startup": false,
-  "effort": "eco",
+  "effort": "balanced",
   "mode": "strict_lossless",
   "format": "smallest_compatible",
   "suffix": "_compressed",
   "clipboard": {"enabled": true, "mode": "preserve", "save_original": false, "cache_mb": 50, "retention_hours": 24},
   "folders": [],
-  "resources": {"workers": 1, "queue_limit": 32, "memory_mb": 128, "min_free_ram_mb": 512, "min_free_disk_mb": 500, "timeout_seconds": 30},
+  "resources": {"workers": 2, "queue_limit": 32, "memory_mb": 128, "min_free_ram_mb": 512, "min_free_disk_mb": 500, "timeout_seconds": 120},
   "eligibility": {"min_input_kb": 100, "min_savings_percent": 5, "min_savings_kb": 10, "max_input_mb": 50, "max_megapixels": 20},
   "storage": {"permanent_output_budget_mb": 250, "history_limit": 500, "history_mb": 2, "logs_mb": 2},
   "notifications": false
@@ -68,6 +68,34 @@ fn config_with_utf8_bom_is_accepted() {
 fn partial_config_falls_back_to_defaults_per_field() {
     let cfg = Config::parse(r#"{"effort": "balanced", "resources": {"memory_mb": 256}}"#).unwrap();
     assert_eq!(cfg.effort, Effort::Balanced);
+    // Effective timeout grows with file size, effort and reduced mode, within 1..=3600 s.
+    assert_eq!(Config::default().resources.timeout_seconds, 120);
+    assert_eq!(Config::default().resources.cancel_grace_ms, 3000);
+    assert!(Config::default().resources.temp_cleanup);
+    let dir = std::env::temp_dir().join(format!("mediacompact-timeout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let small = dir.join("small.png");
+    let huge = dir.join("huge.png");
+    std::fs::write(&small, vec![0u8; 1024]).unwrap();
+    std::fs::write(&huge, vec![0u8; 21 * 1024 * 1024]).unwrap();
+    let mut c = Config::default();
+    assert_eq!(c.effective_timeout_seconds(&small), 120);
+    assert_eq!(c.effective_timeout_seconds(&huge), 240);
+    let jpg = dir.join("small.jpg");
+    std::fs::write(&jpg, vec![0u8; 1024]).unwrap();
+    assert_eq!(c.effective_timeout_seconds(&jpg), 90);
+    c.mode = Mode::Reduced;
+    assert_eq!(c.effective_timeout_seconds(&small), 180);
+    c.mode = Mode::StrictLossless;
+    c.effort = Effort::Eco;
+    assert_eq!(c.effective_timeout_seconds(&small), 90);
+    c.effort = Effort::Maximum;
+    assert_eq!(c.effective_timeout_seconds(&small), 180);
+    c.resources.timeout_seconds = 3600;
+    c.mode = Mode::Reduced;
+    assert_eq!(c.effective_timeout_seconds(&huge), 3600);
+    let _ = std::fs::remove_dir_all(dir);
     assert_eq!(cfg.resources.memory_mb, 256);
     assert_eq!(cfg.resources.queue_limit, 32);
     assert_eq!(cfg.mode, Mode::StrictLossless);
@@ -115,7 +143,11 @@ fn folder_rule_with_overrides_parses_and_applies() {
     );
     assert_eq!(eff.mode, Mode::PixelLossless);
     assert_eq!(eff.effort, Effort::Maximum);
-    assert_eq!(cfg.effort, Effort::Eco, "the global setting is untouched");
+    assert_eq!(
+        cfg.effort,
+        Effort::Balanced,
+        "the global setting is untouched"
+    );
     assert_eq!(eff.template, "{name}.optimized.{ext}");
     assert!(rule.extension_allowed(Path::new("a.PNG")));
     assert!(

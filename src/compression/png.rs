@@ -35,16 +35,66 @@ fn is_ancillary(ty: &[u8; 4]) -> bool {
     ty[0] & 0x20 != 0
 }
 
-/// Strict mode: every ancillary chunk type present in the source (ICC profile, EXIF,
-/// text, physical size, ...) must still be present in the output.
-pub fn check_ancillary_preserved(src: &[[u8; 4]], out: &[[u8; 4]]) -> Result<(), String> {
-    for ty in src.iter().filter(|t| is_ancillary(t)) {
-        if !out.contains(ty) {
-            return Err(format!(
-                "ancillary chunk {} would be lost",
-                String::from_utf8_lossy(ty)
-            ));
+/// An ancillary chunk with its full contents, used to verify strict-mode metadata preservation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AncillaryChunk {
+    pub ty: [u8; 4],
+    pub data: Vec<u8>,
+}
+
+/// Lists ancillary chunks (ICC profile, EXIF, text, physical size, ...) with their full data,
+/// validating that every chunk length stays inside the buffer.
+pub fn ancillary_chunks(data: &[u8]) -> Result<Vec<AncillaryChunk>, String> {
+    if !data.starts_with(&SIGNATURE) {
+        return Err("missing PNG signature".into());
+    }
+    let mut pos = SIGNATURE.len();
+    let mut chunks = Vec::new();
+    while pos < data.len() {
+        let header = data.get(pos..pos + 8).ok_or("truncated chunk header")?;
+        let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let ty: [u8; 4] = header[4..8].try_into().unwrap();
+        let start = pos + 8;
+        let end = start
+            .checked_add(len)
+            .filter(|&e| e <= data.len())
+            .ok_or("chunk extends past end of file")?;
+        if is_ancillary(&ty) {
+            chunks.push(AncillaryChunk {
+                ty,
+                data: data[start..end].to_vec(),
+            });
         }
+        // length + type + data + crc
+        pos = end
+            .checked_add(4)
+            .filter(|&p| p <= data.len())
+            .ok_or("chunk extends past end of file")?;
+    }
+    Ok(chunks)
+}
+
+/// Strict mode: every ancillary chunk present in the source must still be present in the
+/// output with the same contents, in the same relative order. Checking the type alone would
+/// let a changed ICC profile, EXIF block or text chunk pass verification.
+pub fn check_ancillary_preserved(
+    src: &[AncillaryChunk],
+    out: &[AncillaryChunk],
+) -> Result<(), String> {
+    let mut from = 0usize;
+    for s in src {
+        let found = out[from..]
+            .iter()
+            .position(|o| o.ty == s.ty && o.data == s.data);
+        if let Some(i) = found {
+            from += i + 1;
+            continue;
+        }
+        let name = String::from_utf8_lossy(&s.ty);
+        if out.iter().any(|o| o.ty == s.ty) {
+            return Err(format!("ancillary chunk {name} content differs"));
+        }
+        return Err(format!("ancillary chunk {name} would be lost"));
     }
     Ok(())
 }

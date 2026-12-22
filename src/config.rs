@@ -14,6 +14,8 @@ pub enum Effort {
     Eco,
     Balanced,
     Maximum,
+    /// Picks the effort and one lossless format from a lightweight content analysis.
+    Adaptive,
 }
 
 impl Effort {
@@ -22,16 +24,19 @@ impl Effort {
             "eco" => Some(Self::Eco),
             "balanced" => Some(Self::Balanced),
             "maximum" => Some(Self::Maximum),
+            "adaptive" | "smart" => Some(Self::Adaptive),
             _ => None,
         }
     }
 
-    /// oxipng preset level (0-6). Eco stays cheap; Maximum is opt-in.
+    /// oxipng preset level (0-6). Eco stays cheap; Maximum is opt-in. Adaptive has no fixed
+    /// level; it resolves to Eco or Balanced per image before encoding.
     pub fn oxipng_level(self) -> u8 {
         match self {
             Self::Eco => 1,
             Self::Balanced => 3,
             Self::Maximum => 5,
+            Self::Adaptive => 3,
         }
     }
 
@@ -41,10 +46,12 @@ impl Effort {
             Self::Eco => 2,
             Self::Balanced => 4,
             Self::Maximum => 6,
+            Self::Adaptive => 4,
         }
     }
 
     /// Eco tries one candidate format; Balanced and Maximum may compare two, sequentially.
+    /// Adaptive starts with both so it can choose the best one for the image content.
     pub fn max_candidates(self) -> usize {
         match self {
             Self::Eco => 1,
@@ -341,6 +348,17 @@ pub enum ClipboardMode {
     SmartCopy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMultiple {
+    /// Ask before compressing 2 or more copied picture files (up to `multiple_images_ask_max`).
+    Ask,
+    /// Leave 2 or more copied picture files unchanged.
+    Skip,
+    /// Compress every copied picture file without asking.
+    Compress,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Clipboard {
@@ -351,6 +369,11 @@ pub struct Clipboard {
     pub save_original: bool,
     pub cache_mb: u32,
     pub retention_hours: u32,
+    /// What to do when 2 or more picture files are copied together (for example, moving files
+    /// in File Explorer). One picture is still compressed automatically.
+    pub multiple_images: ClipboardMultiple,
+    /// Ask only when at most this many pictures are copied; larger sets are left unchanged.
+    pub multiple_images_ask_max: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +393,10 @@ pub struct Resources {
     pub min_free_ram_mb: u32,
     pub min_free_disk_mb: u32,
     pub timeout_seconds: u32,
+    /// How long a worker may keep working after a stop request before it is terminated.
+    pub cancel_grace_ms: u32,
+    /// Remove incomplete output files left by a stopped or timed-out worker.
+    pub temp_cleanup: bool,
     /// Below this much free RAM processing is suspended (below `min_free_ram_mb` it is deferred).
     pub suspend_free_ram_mb: u32,
     /// New jobs wait while system CPU is above this percentage.
@@ -388,6 +415,10 @@ pub struct Eligibility {
     pub min_savings_kb: u32,
     pub max_input_mb: u32,
     pub max_megapixels: u32,
+    /// Hold files to the two limits above as well. Off (the default): they apply to pictures
+    /// copied to the clipboard only, and every file you add (Explorer, drag and drop, folders,
+    /// watched folders) is compressed whatever its size.
+    pub limit_files: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -445,6 +476,21 @@ fn default_exclude_dirs() -> Vec<String> {
 }
 
 pub const ORIGINAL_DIR: &str = "Original";
+
+/// What happens to the originals of pictures you add yourself (dropped on the progress window
+/// or picked with Compress Files) once the smaller copies are saved. Nothing is ever changed
+/// while compressing: this is decided after the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropOriginals {
+    /// Ask after each run (the default).
+    #[default]
+    Ask,
+    /// Keep the originals and the smaller copies, without asking.
+    Keep,
+    /// Move the originals to the Recycle Bin after checking each copy, without asking.
+    RecycleBin,
+}
 
 /// What happens to a picture once a verified smaller copy of it is saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -628,7 +674,7 @@ impl FolderRule {
 
     /// The global config with this rule's overrides applied.
     pub fn apply(&self, base: &Config) -> Config {
-        let mut c = base.clone();
+        let mut c = base.clone().for_files();
         let e = &mut c.eligibility;
         e.min_input_kb = self.min_input_kb.unwrap_or(e.min_input_kb);
         e.max_input_mb = self.max_input_mb.unwrap_or(e.max_input_mb);
@@ -647,11 +693,71 @@ impl FolderRule {
     }
 }
 
+/// Windows Explorer context menu integration. Everything is per-user (HKCU) and removed when
+/// turned off or uninstalled.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextMenu {
+    /// Show any MediaCompact entries in the Windows right-click menu.
+    pub enabled: bool,
+    /// "Compress with MediaCompact": quick compression with the profile below.
+    pub compress: bool,
+    /// "Compress with Options...": asks for mode, quality, format and destination.
+    pub compress_options: bool,
+    /// "Compress Folder": processes all pictures in the selected folder.
+    pub compress_folder: bool,
+    /// Show the entries for picture files.
+    pub files: bool,
+    /// Show the entries for folders.
+    pub folders: bool,
+    /// Group the entries in one MediaCompact submenu instead of separate entries.
+    pub as_submenu: bool,
+    /// File extensions that show the file entries (png, bmp, jpg, jpeg, webp).
+    pub file_types: Vec<String>,
+    /// Compress Folder also processes sub-folders.
+    pub recursive_folders: bool,
+    /// Default profile used by the quick "Compress with MediaCompact" action.
+    pub profile_mode: Mode,
+    pub profile_reduction_percent: u32,
+    pub profile_format: Format,
+    pub profile_effort: Effort,
+    /// Empty: write the smaller copies beside each original.
+    pub profile_output: String,
+}
+
+impl Default for ContextMenu {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            compress: true,
+            compress_options: true,
+            compress_folder: true,
+            files: true,
+            folders: true,
+            as_submenu: true,
+            file_types: ["png", "bmp", "jpg", "jpeg", "webp"]
+                .map(String::from)
+                .into(),
+            recursive_folders: false,
+            profile_mode: Mode::StrictLossless,
+            profile_reduction_percent: 10,
+            profile_format: Format::SmallestCompatible,
+            profile_effort: Effort::Balanced,
+            profile_output: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub schema_version: u32,
     pub startup: bool,
+    /// Start compressing files dropped on the progress window right away. When off, dropped
+    /// files wait in the list until the user presses Start.
+    pub start_on_drop: bool,
+    /// What to do with the originals of pictures added by hand, after they are compressed.
+    pub drop_originals: DropOriginals,
     pub effort: Effort,
     pub mode: Mode,
     pub format: Format,
@@ -668,6 +774,7 @@ pub struct Config {
     pub storage: Storage,
     pub hotkeys: Hotkeys,
     pub notifications: bool,
+    pub context_menu: ContextMenu,
 }
 
 impl Default for Clipboard {
@@ -679,6 +786,8 @@ impl Default for Clipboard {
             save_original: false,
             cache_mb: 50,
             retention_hours: 24,
+            multiple_images: ClipboardMultiple::Ask,
+            multiple_images_ask_max: 3,
         }
     }
 }
@@ -686,12 +795,14 @@ impl Default for Clipboard {
 impl Default for Resources {
     fn default() -> Self {
         Self {
-            workers: 1,
+            workers: 2,
             queue_limit: 32,
             memory_mb: 128,
             min_free_ram_mb: 512,
             min_free_disk_mb: 500,
-            timeout_seconds: 30,
+            timeout_seconds: 120,
+            cancel_grace_ms: 3000,
+            temp_cleanup: true,
             suspend_free_ram_mb: 256,
             cpu_defer_percent: 85,
             worker_cpu_percent: 100,
@@ -709,6 +820,7 @@ impl Default for Eligibility {
             min_savings_kb: 10,
             max_input_mb: 50,
             max_megapixels: 20,
+            limit_files: false,
         }
     }
 }
@@ -739,7 +851,7 @@ impl Default for Config {
         Self {
             schema_version: SCHEMA_VERSION,
             startup: false,
-            effort: Effort::Eco,
+            effort: Effort::Balanced,
             mode: Mode::StrictLossless,
             format: Format::SmallestCompatible,
             suffix: "_compressed".into(),
@@ -754,6 +866,9 @@ impl Default for Config {
             storage: Storage::default(),
             hotkeys: Hotkeys::default(),
             notifications: false,
+            start_on_drop: true,
+            drop_originals: DropOriginals::default(),
+            context_menu: ContextMenu::default(),
         }
     }
 }
@@ -825,6 +940,37 @@ pub fn render_template(
 }
 
 impl Config {
+    /// Effective worker timeout: larger files, reductions and Maximum take longer; Fast is
+    /// shorter. The result stays within 1 to 3600 seconds.
+    pub fn effective_timeout_seconds(&self, path: &Path) -> u32 {
+        let base = u64::from(self.resources.timeout_seconds.max(1));
+        let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let mb = bytes / (1024 * 1024);
+        let mut t = base;
+        if mb >= 20 {
+            t = t.saturating_mul(2);
+        } else if mb >= 8 {
+            t = t.saturating_mul(3) / 2;
+        }
+        t = match self.effort {
+            Effort::Eco => t.saturating_mul(3) / 4,
+            Effort::Maximum => t.saturating_mul(3) / 2,
+            Effort::Balanced | Effort::Adaptive => t,
+        };
+        // JPEG and WebP re-encodes are faster than PNG optimization.
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("jpg" | "jpeg" | "webp")) {
+            t = t.saturating_mul(3) / 4;
+        }
+        if self.mode == Mode::Reduced {
+            t = t.saturating_mul(3) / 2;
+        }
+        t.clamp(1, 3600) as u32
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(format!(
@@ -852,6 +998,7 @@ impl Config {
             10_000_000,
         )?;
         in_range("resources.timeout_seconds", r.timeout_seconds, 1, 3600)?;
+        in_range("resources.cancel_grace_ms", r.cancel_grace_ms, 0, 30_000)?;
         in_range("resources.cpu_defer_percent", r.cpu_defer_percent, 10, 100)?;
         in_range("resources.worker_cpu_percent", r.worker_cpu_percent, 5, 100)?;
         let e = &self.eligibility;
@@ -872,6 +1019,22 @@ impl Config {
             1,
             90,
         )?;
+        in_range(
+            "context_menu.profile_reduction_percent",
+            self.context_menu.profile_reduction_percent,
+            1,
+            90,
+        )?;
+        for t in &self.context_menu.file_types {
+            let ok = ["png", "bmp", "jpg", "jpeg", "webp"]
+                .iter()
+                .any(|s| t.eq_ignore_ascii_case(s));
+            if !ok {
+                return Err(format!(
+                    "context_menu.file_types: unsupported picture type {t:?}"
+                ));
+            }
+        }
         self.external.validate()?;
         in_range("clipboard.cache_mb", self.clipboard.cache_mb, 0, 10_000)?;
         in_range(
@@ -879,6 +1042,12 @@ impl Config {
             self.clipboard.retention_hours,
             0,
             24 * 365,
+        )?;
+        in_range(
+            "clipboard.multiple_images_ask_max",
+            self.clipboard.multiple_images_ask_max,
+            2,
+            20,
         )?;
         let s = &self.storage;
         in_range(
@@ -989,6 +1158,15 @@ impl Config {
     }
 
     /// Hash of every setting that changes what a compression produces; part of the dedup key.
+    /// The config for a file the user (or a watched folder) added: the size and megapixel limits
+    /// are lifted unless `eligibility.limit_files` is on. Clipboard pictures keep them.
+    pub fn for_files(mut self) -> Config {
+        if !self.eligibility.limit_files {
+            self.eligibility.max_input_mb = NO_LIMIT_MB;
+            self.eligibility.max_megapixels = NO_LIMIT_MP;
+        }
+        self
+    }
     pub fn fingerprint(&self) -> String {
         let key = format!(
             "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}",
@@ -1006,6 +1184,10 @@ impl Config {
         blake3::hash(key.as_bytes()).to_hex()[..16].to_string()
     }
 }
+
+/// Stand-ins for "no limit" (1 TB, 1 million megapixels).
+const NO_LIMIT_MB: u32 = 1_000_000;
+const NO_LIMIT_MP: u32 = 1_000_000;
 
 /// Modifier bit values match Win32 `MOD_*`.
 pub const MOD_ALT: u32 = 1;

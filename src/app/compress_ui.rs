@@ -36,7 +36,7 @@ use super::picker::{self, Purpose};
 use super::rules::{self, DESTS, NAMES};
 use super::settings::{EFFORTS, FORMATS};
 use super::ui::{self, Builder, PRESETS, ctl, text};
-use super::{App, progress_ui, tray, win};
+use super::{App, preview, progress_ui, tray, win};
 use crate::config::{Config, Destination, FolderRule, Mode, Originals};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -134,6 +134,7 @@ const ID_MAX_MB: i32 = 523;
 const ID_MIN_SAVE: i32 = 524;
 const ID_WORKERS: i32 = 525;
 const ID_TIMEOUT: i32 = 526;
+const ID_PREVIEW: usize = 527;
 /// The most pictures offered at once (the settings file allows up to 16).
 const MAX_AT_ONCE: u32 = 8;
 /// Controls that belong to the settings group (enabled only while a folder is selected).
@@ -406,6 +407,7 @@ fn build(hwnd: HWND, dpi: u32, cfg: &Config) {
     b.y = 218;
     b.button(16, 120, "Add folders...", ID_ADD, false);
     b.button(144, 90, "Remove", ID_REMOVE, false);
+    b.button(242, 140, "Preview picture...", ID_PREVIEW, false);
     b.button(532, 212, "Use these settings for all", ID_ALL, false);
 
     b.child(
@@ -1141,6 +1143,40 @@ fn originals_changed(hwnd: HWND) {
     apply(hwnd, Part::Originals);
 }
 
+/// Opens the first picture of the selected folder (or the first ticked folder) in the preview
+/// window, so the user can see what will be compressed before starting.
+fn preview_selected(hwnd: HWND, app: &App) {
+    let picked: Option<(FolderRule, Option<Vec<PathBuf>>)> = {
+        let entries = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        let sel = selected_indices(hwnd);
+        let entry = sel
+            .first()
+            .and_then(|&i| entries.get(i))
+            .or_else(|| entries.iter().find(|e| e.ticked));
+        entry.map(|e| (e.rule.clone(), e.files.as_ref().map(|f| f.0.clone())))
+    };
+    let Some((rule, files)) = picked else {
+        win::info(
+            hwnd,
+            "Add a folder or select one in the list to preview its pictures.",
+            "Compress folders",
+        );
+        return;
+    };
+    let first = files
+        .and_then(|f| f.into_iter().next())
+        .or_else(|| pictures_in(&rule).0.into_iter().next());
+    match first {
+        Some(path) => preview::open_preview(hwnd, &path),
+        None => win::info(
+            hwnd,
+            "There are no pictures to preview in this folder.",
+            "Compress folders",
+        ),
+    }
+    let _ = app;
+}
+
 /// Checks every ticked folder, then queues them as one batch, each with its own settings.
 fn start(hwnd: HWND, app: &Arc<App>) {
     // (row, settings, keep watching, pictures if already counted)
@@ -1414,6 +1450,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 ID_ADD => ask_folders(hwnd, app),
                 ID_REMOVE => remove_selected(hwnd),
+                ID_PREVIEW => preview_selected(hwnd, app),
                 ID_ALL => apply(hwnd, Part::Every),
                 ID_DEST_BROWSE => browse(hwnd, ID_DEST_TEXT, Purpose::CopiesFolder),
                 ID_ORIGINALS_BROWSE => browse(hwnd, ID_ORIGINALS_TEXT, Purpose::OriginalsFolder),

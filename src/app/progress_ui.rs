@@ -20,40 +20,50 @@
 //! it is open a 400 ms timer refreshes it, and does nothing when nothing changed.
 
 use super::ui::{self, ctl};
-use super::{App, clipboard, tray, win};
+use super::{App, clipboard, compress_ui, picker, preview, settings, tray, win};
 use crate::progress::{self, Item, Outcome, State};
 use crate::queue::{Area, Hold};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawTextW, FillRect, FrameRect, GetSysColor, GetSysColorBrush, InvalidateRect, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    DrawTextW, FillRect, FrameRect, GetSysColor, GetSysColorBrush, InvalidateRect, ScreenToClient,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
-    ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCOLUMNW, NMBCDROPDOWN,
-    NMHDR, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, OpenThemeData,
+    ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCOLUMNW, LVHITTESTINFO,
+    NMBCDROPDOWN, NMHDR, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, OpenThemeData,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus};
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, GetClientRect, GetCursorPos, IDC_ARROW, IsDialogMessageW, IsIconic, KillTimer,
     LoadCursorW, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
     MoveWindow, RegisterClassW, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer,
     ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_GETMINMAXINFO, WM_NOTIFY, WM_SETICON, WM_SIZE, WM_THEMECHANGED,
-    WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
-    WS_VSCROLL,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_GETMINMAXINFO, WM_NOTIFY, WM_SETICON, WM_SIZE,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_ACCEPTFILES, WS_EX_CLIENTEDGE,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
 };
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static FONT: AtomicIsize = AtomicIsize::new(0);
+static NEXT_STAGED_ID: AtomicU64 = AtomicU64::new(0);
+/// Dropped files waiting for the user to press Start (when "start on drop" is off).
+static STAGED: Mutex<Vec<Staged>> = Mutex::new(Vec::new());
+
+struct Staged {
+    id: u64,
+    path: PathBuf,
+    size: u64,
+}
 static HEAD_FONT: AtomicIsize = AtomicIsize::new(0);
 static VIEW: Mutex<View> = Mutex::new(View {
     rows: Vec::new(),
@@ -76,12 +86,15 @@ struct View {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    /// Dropped and waiting for the user to press Start.
+    Staged,
     Waiting,
     Running,
     Smaller,
     Unchanged,
     Skipped,
     Failed,
+    TimedOut,
     Stopped,
 }
 
@@ -98,12 +111,36 @@ struct Row {
     /// The item's area is paused (its bar and status say so).
     paused: bool,
     stopping: bool,
+    /// Hashes reported by the worker and whether it verified the copy; needed before the
+    /// original may be deleted or replaced from here.
+    source_hash: Option<String>,
+    output_hash: Option<String>,
+    verified: bool,
+    /// Diagnosis text for Copy task details.
+    diagnostic: String,
 }
+
+/// One selected row: (source, kind, id, open target, output, source hash, output hash, verified,
+/// diagnostics).
+type Selected = (
+    PathBuf,
+    Kind,
+    u64,
+    PathBuf,
+    Option<PathBuf>,
+    Option<String>,
+    Option<String>,
+    bool,
+    String,
+);
 
 impl Row {
     /// Worth running again: it did not produce a result for a reason that may pass.
     fn retryable(&self) -> bool {
-        matches!(self.kind, Kind::Failed | Kind::Stopped | Kind::Skipped)
+        matches!(
+            self.kind,
+            Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped
+        )
     }
 
     /// The file Open and Show in folder use: the smaller copy when there is one.
@@ -112,6 +149,18 @@ impl Row {
             .clone()
             .filter(|o| o.exists())
             .unwrap_or_else(|| self.path.clone())
+    }
+
+    /// The original can be deleted or replaced only after a verified result, while both files
+    /// still exist and their hashes are known.
+    fn manageable(&self) -> Option<(PathBuf, String, PathBuf, String)> {
+        if self.kind != Kind::Smaller || !self.verified {
+            return None;
+        }
+        let sh = self.source_hash.clone()?;
+        let oh = self.output_hash.clone()?;
+        let out = self.output.clone().filter(|o| o.exists())?;
+        self.path.exists().then(|| (self.path.clone(), sh, out, oh))
     }
 }
 
@@ -130,6 +179,12 @@ const ID_RUN_NEXT: usize = 312;
 const ID_REMOVE: usize = 313;
 const ID_RETRY: usize = 314;
 const ID_CLEAR: usize = 315;
+const ID_ADD_FILES: usize = 316;
+const ID_FOLDERS: usize = 317;
+const ID_WATCHED: usize = 318;
+const ID_SETTINGS: usize = 319;
+const ID_DELETE_ORIGINALS: usize = 320;
+const ID_START: usize = 321;
 const CM_OPEN: usize = 400;
 const CM_SHOW: usize = 401;
 const CM_RUN_NEXT: usize = 402;
@@ -139,6 +194,18 @@ const CM_REMOVE: usize = 405;
 const CM_RETRY: usize = 406;
 const CM_COPY: usize = 407;
 const CM_SELECT_ALL: usize = 408;
+const CM_COMPARE: usize = 409;
+const CM_PREVIEW: usize = 410;
+const CM_DELETE_ORIGINAL: usize = 411;
+const CM_REPLACE_ORIGINAL: usize = 412;
+const CM_OPEN_ORIGINAL: usize = 413;
+const CM_OPEN_COMPRESSED: usize = 414;
+const CM_COPY_DIAG: usize = 415;
+const CM_RETRY_ALL: usize = 416;
+/// "No" is the default button for destructive confirmations.
+const MB_DEFBUTTON2: u32 = 0x100;
+/// Picture extensions the manual drop area discovers inside folders by default.
+const MEDIA_EXTENSIONS: [&str; 5] = ["png", "bmp", "jpg", "jpeg", "webp"];
 const TIMER: usize = 1;
 const TICK_MS: u32 = 400;
 
@@ -222,9 +289,9 @@ const VK_CONTROL: i32 = 0x11;
 /// Status text colour for failures (readable on white and on the selection colour).
 const FAIL_TEXT: COLORREF = 0x001C_2BC4;
 /// Logical (96 dpi) window size and smallest size.
-const START_W: i32 = 860;
-const START_H: i32 = 560;
-const MIN_W: i32 = 800;
+const START_W: i32 = 940;
+const START_H: i32 = 580;
+const MIN_W: i32 = 900;
 const MIN_H: i32 = 420;
 const M: i32 = 16;
 
@@ -289,7 +356,7 @@ pub fn open(app: &Arc<App>) {
         let dpi = GetDpiForSystem().max(96);
         let title = win::wide("MediaCompact progress");
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_ACCEPTFILES,
             class.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -310,6 +377,7 @@ pub fn open(app: &Arc<App>) {
         SendMessageW(hwnd, WM_SETICON, 0, icon); // small
         SendMessageW(hwnd, WM_SETICON, 1, icon); // big
         build(hwnd, dpi);
+        DragAcceptFiles(hwnd, 1);
         layout(hwnd);
         refresh(hwnd);
         SetTimer(hwnd, TIMER, TICK_MS, None);
@@ -392,13 +460,20 @@ fn build(hwnd: HWND, dpi: u32) {
     let button = |b: &mut ui::Builder, text: &str, id: usize, style: u32| {
         b.child("BUTTON", text, style | WS_TABSTOP, 0, r, id as i32)
     };
+    button(&mut b, "Start", ID_START, 0);
     button(&mut b, "Pause", ID_PAUSE, BS_SPLITBUTTON);
     button(&mut b, "Stop all", ID_STOP_ALL, 0);
     button(&mut b, "Run next", ID_RUN_NEXT, 0);
     button(&mut b, "Remove", ID_REMOVE, 0);
     button(&mut b, "Retry", ID_RETRY, 0);
+    button(&mut b, "Delete originals...", ID_DELETE_ORIGINALS, 0);
     button(&mut b, "Clear finished", ID_CLEAR, 0);
     button(&mut b, "Close", IDCANCEL, 0);
+    // Quick access: add files, open the folders window, watched folders and settings.
+    button(&mut b, "Add files...", ID_ADD_FILES, 0);
+    button(&mut b, "Folders...", ID_FOLDERS, 0);
+    button(&mut b, "Watched folders", ID_WATCHED, 0);
+    button(&mut b, "Settings", ID_SETTINGS, 0);
     // SAFETY: opening the visual-styles data for the list's progress bars (may be null).
     let theme = unsafe { OpenThemeData(list, win::wide("PROGRESS").as_ptr()) };
     VIEW.lock().unwrap_or_else(|e| e.into_inner()).theme = theme as isize;
@@ -433,15 +508,29 @@ fn layout(hwnd: HWND) {
         inner - p(48),
         p(64),
     );
-    // Buttons: two groups on the left (whole queue, then the selection), two on the right.
+    // Quick access buttons beside the filter row.
+    let mut qx = w - p(M);
+    for (id, bw) in [
+        (ID_SETTINGS, 78),
+        (ID_WATCHED, 112),
+        (ID_FOLDERS, 78),
+        (ID_ADD_FILES, 84),
+    ] {
+        qx -= p(bw);
+        place(id as i32, qx, p(94), p(bw), p(26));
+        qx -= p(6);
+    }
+    // Buttons: two groups on the left (whole queue, then the selection), three on the right.
     let bh = p(28);
     let mut x = p(M);
     for (id, bw, gap_after) in [
-        (ID_PAUSE, 104, 8),
-        (ID_STOP_ALL, 84, 24),
-        (ID_RUN_NEXT, 84, 8),
-        (ID_REMOVE, 84, 8),
-        (ID_RETRY, 84, 0),
+        (ID_START, 64, 8),
+        (ID_PAUSE, 92, 8),
+        (ID_STOP_ALL, 76, 16),
+        (ID_RUN_NEXT, 76, 8),
+        (ID_REMOVE, 76, 8),
+        (ID_RETRY, 64, 8),
+        (ID_DELETE_ORIGINALS, 124, 0),
     ] {
         place(id as i32, x, buttons_y, p(bw), bh);
         x += p(bw + gap_after);
@@ -473,7 +562,7 @@ fn sentence(s: &str) -> String {
 
 fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
     let paused = app.queue.is_paused(it.area);
-    let (kind, status, result, output) = match &it.state {
+    let (kind, status, result, output, source_hash, output_hash, verified) = match &it.state {
         State::Waiting => (
             Kind::Waiting,
             if paused {
@@ -488,6 +577,9 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
                 String::new()
             },
             None,
+            None,
+            None,
+            false,
         ),
         State::Running { since } => (
             Kind::Running,
@@ -499,6 +591,9 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
             .to_string(),
             progress::human_duration(since.elapsed().as_secs()),
             None,
+            None,
+            None,
+            false,
         ),
         State::Done { outcome, .. } => match outcome {
             Outcome::Smaller {
@@ -506,6 +601,9 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
                 after,
                 output,
                 note,
+                source_hash,
+                output_hash,
+                verified,
             } => {
                 let mut text = if *before > 0 {
                     format!(
@@ -520,16 +618,60 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
                 if let Some(n) = note {
                     text += &format!(". {}", sentence(n));
                 }
-                (Kind::Smaller, "Smaller".into(), text, output.clone())
+                (
+                    Kind::Smaller,
+                    "Completed".into(),
+                    text,
+                    output.clone(),
+                    source_hash.clone(),
+                    output_hash.clone(),
+                    *verified,
+                )
             }
-            Outcome::Unchanged(r) => (Kind::Unchanged, "Not changed".into(), sentence(r), None),
-            Outcome::Skipped(r) => (Kind::Skipped, "Skipped".into(), sentence(r), None),
-            Outcome::Failed(r) => (Kind::Failed, "Failed".into(), sentence(r), None),
+            Outcome::Unchanged(r) => (
+                Kind::Unchanged,
+                "Not changed".into(),
+                sentence(r),
+                None,
+                None,
+                None,
+                false,
+            ),
+            Outcome::Skipped(r) => (
+                Kind::Skipped,
+                "Skipped".into(),
+                sentence(r),
+                None,
+                None,
+                None,
+                false,
+            ),
+            Outcome::Failed(r) => (
+                Kind::Failed,
+                "Failed".into(),
+                sentence(r),
+                None,
+                None,
+                None,
+                false,
+            ),
+            Outcome::TimedOut(r) => (
+                Kind::TimedOut,
+                "Timed out".into(),
+                sentence(r),
+                None,
+                None,
+                None,
+                false,
+            ),
             Outcome::Cancelled => (
                 Kind::Stopped,
                 "Stopped".into(),
                 "Stopped before it finished".into(),
                 None,
+                None,
+                None,
+                false,
             ),
         },
     };
@@ -555,19 +697,57 @@ fn row_of(app: &App, it: &Item, all: &[Item]) -> Row {
         path: it.path.clone(),
         kind,
         cols: [name, status, result, folder],
-        frac: progress::estimate(it, all),
+        // Engines do not report real percentages: draw an indeterminate bar with elapsed time.
+        frac: if it.is_running() {
+            0.0
+        } else {
+            progress::estimate(it, all)
+        },
         output,
         paused,
         stopping: it.stop_requested,
+        source_hash,
+        output_hash,
+        verified,
+        diagnostic: it.diagnostic.clone(),
     }
 }
 
 fn shown(kind: Kind, filter: usize) -> bool {
     match filter {
-        1 => matches!(kind, Kind::Waiting | Kind::Running),
-        2 => !matches!(kind, Kind::Waiting | Kind::Running),
-        3 => matches!(kind, Kind::Failed | Kind::Stopped),
+        1 => matches!(kind, Kind::Staged | Kind::Waiting | Kind::Running),
+        2 => !matches!(kind, Kind::Staged | Kind::Waiting | Kind::Running),
+        3 => matches!(kind, Kind::Failed | Kind::TimedOut | Kind::Stopped),
         _ => true,
+    }
+}
+
+fn staged_row(s: &Staged) -> Row {
+    Row {
+        id: s.id,
+        path: s.path.clone(),
+        kind: Kind::Staged,
+        cols: [
+            file_name(&s.path),
+            "Ready to start".into(),
+            if s.size > 0 {
+                win::human(s.size)
+            } else {
+                String::new()
+            },
+            s.path
+                .parent()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default(),
+        ],
+        frac: 0.0,
+        output: None,
+        paused: false,
+        stopping: false,
+        source_hash: None,
+        output_hash: None,
+        verified: false,
+        diagnostic: String::new(),
     }
 }
 
@@ -631,13 +811,17 @@ fn refresh(hwnd: HWND) {
     let mut waiting: Vec<&Item> = snap.items.iter().filter(|i| i.is_waiting()).collect();
     waiting.sort_by_key(|i| (order.get(&i.path).copied().unwrap_or(usize::MAX), i.id));
     let done = snap.items.iter().rev().filter(|i| i.is_done());
-    let rows: Vec<Row> = running
+    let mut rows: Vec<Row> = running
         .into_iter()
-        .chain(waiting)
-        .chain(done)
         .map(|i| row_of(app, i, &snap.items))
-        .filter(|r| shown(r.kind, filter))
         .collect();
+    if shown(Kind::Staged, filter) {
+        let staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+        rows.extend(staged.iter().map(staged_row));
+    }
+    rows.extend(waiting.into_iter().map(|i| row_of(app, i, &snap.items)));
+    rows.extend(done.map(|i| row_of(app, i, &snap.items)));
+    rows.retain(|r| shown(r.kind, filter));
 
     let mut v = VIEW.lock().unwrap_or_else(|e| e.into_inner());
     let same_rows =
@@ -701,7 +885,7 @@ fn refresh(hwnd: HWND) {
             hwnd,
             ID_EMPTY,
             if snap.items.is_empty() {
-                "Nothing to compress right now.\n\nPictures you copy, new pictures in watched folders and folders you compress from the tray menu show up here while MediaCompact works on them."
+                "Nothing to compress right now.\n\nDrag pictures or folders here to compress them. Pictures you copy and new pictures in watched folders show up here while MediaCompact works on them."
             } else {
                 "Nothing to show here. Choose \"Everything\" to see all pictures."
             },
@@ -715,6 +899,7 @@ fn update_texts(hwnd: HWND, app: &App, snap: &progress::Snapshot) {
     let t = &snap.totals;
     let q = app.queue.stats();
     let suspended = app.engine.suspended_reason();
+    let staged = STAGED.lock().unwrap_or_else(|e| e.into_inner()).len();
     let head = if t.active() {
         if q.paused {
             format!("Paused: {} of {} done", t.finished, t.total)
@@ -727,11 +912,16 @@ fn update_texts(hwnd: HWND, app: &App, snap: &progress::Snapshot) {
                 t.total
             )
         }
-    } else if t.total > 0 && !snap.items.is_empty() {
+    } else if t.total > 0 && !snap.items.is_empty() && staged == 0 {
         format!(
             "Done: {} picture{} checked",
             t.total,
             if t.total == 1 { "" } else { "s" }
+        )
+    } else if staged > 0 {
+        format!(
+            "{staged} picture{} ready to start",
+            if staged == 1 { "" } else { "s" }
         )
     } else {
         "Nothing to compress right now".into()
@@ -756,12 +946,19 @@ fn update_texts(hwnd: HWND, app: &App, snap: &progress::Snapshot) {
         if t.skipped > 0 {
             parts.push(format!("{} skipped", t.skipped));
         }
+        if t.timed_out > 0 {
+            parts.push(format!("{} timed out", t.timed_out));
+        }
         if t.cancelled > 0 {
             parts.push(format!("{} stopped", t.cancelled));
         }
     }
     if t.failed > 0 {
         parts.push(format!("{} failed", t.failed));
+    }
+    if staged > 0 {
+        parts.push(format!("{staged} ready to start"));
+        parts.push("press Start to compress".into());
     }
     if t.saved_bytes() > 0 {
         parts.push(format!("{} saved", win::human(t.saved_bytes())));
@@ -772,6 +969,10 @@ fn update_texts(hwnd: HWND, app: &App, snap: &progress::Snapshot) {
         }
     } else if !t.active() && t.total > 0 && t.elapsed_secs > 0 {
         parts.push(format!("took {}", progress::human_duration(t.elapsed_secs)));
+    }
+    let saved_all = app.engine.stats().transfer_saved();
+    if saved_all > 0 {
+        parts.push(format!("{} saved in total", win::human(saved_all)));
     }
     ui::set_text(hwnd, ID_HEAD, &head);
     ui::set_text(hwnd, ID_DETAIL, &parts.join("  \u{b7}  "));
@@ -826,24 +1027,77 @@ fn update_buttons(hwnd: HWND) {
         ID_REMOVE as i32,
         !rows.is_empty(), // waiting, running (stopped first) and finished rows can all go
     );
-    ui::enable(hwnd, ID_RETRY as i32, any(|r| r.retryable()));
+    ui::enable(hwnd, ID_RETRY as i32, v.rows.iter().any(Row::retryable));
+    ui::enable(
+        hwnd,
+        ID_DELETE_ORIGINALS as i32,
+        v.rows.iter().any(|r| r.manageable().is_some()),
+    );
+    let any_staged = !STAGED.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    ui::enable(hwnd, ID_START as i32, any_staged);
 }
 
-/// (path, kind, id, target) of the selected rows.
-fn selection(hwnd: HWND) -> Vec<(PathBuf, Kind, u64, PathBuf)> {
+/// The selected rows, with what post-compression actions need.
+fn selection(hwnd: HWND) -> Vec<Selected> {
     let list = ctl(hwnd, ID_LIST);
     let sel = selected_indices(list);
     let v = VIEW.lock().unwrap_or_else(|e| e.into_inner());
     sel.iter()
         .filter_map(|&i| v.rows.get(i))
-        .map(|r| (r.path.clone(), r.kind, r.id, r.target()))
+        .map(|r| {
+            (
+                r.path.clone(),
+                r.kind,
+                r.id,
+                r.target(),
+                r.output.clone(),
+                r.source_hash.clone(),
+                r.output_hash.clone(),
+                r.verified,
+                r.diagnostic.clone(),
+            )
+        })
         .collect()
 }
 
-fn paths_of(sel: &[(PathBuf, Kind, u64, PathBuf)], want: impl Fn(Kind) -> bool) -> Vec<PathBuf> {
+/// Every row, in the form `selection` returns.
+fn all_rows(_hwnd: HWND) -> Vec<Selected> {
+    let v = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+    v.rows
+        .iter()
+        .map(|r| {
+            (
+                r.path.clone(),
+                r.kind,
+                r.id,
+                r.target(),
+                r.output.clone(),
+                r.source_hash.clone(),
+                r.output_hash.clone(),
+                r.verified,
+                r.diagnostic.clone(),
+            )
+        })
+        .collect()
+}
+
+fn paths_of(sel: &[Selected], want: impl Fn(Kind) -> bool) -> Vec<PathBuf> {
     sel.iter()
         .filter(|s| want(s.1))
         .map(|s| s.0.clone())
+        .collect()
+}
+
+/// (source, source hash, output, output hash) for the selected rows that can be managed.
+fn manageable_of(sel: &[Selected]) -> Vec<(PathBuf, String, PathBuf, String)> {
+    sel.iter()
+        .filter(|s| s.1 == Kind::Smaller && s.7 && s.0.exists())
+        .filter_map(|s| {
+            let sh = s.5.clone()?;
+            let out = s.4.clone().filter(|o| o.exists())?;
+            let oh = s.6.clone()?;
+            Some((s.0.clone(), sh, out, oh))
+        })
         .collect()
 }
 
@@ -865,9 +1119,26 @@ fn remove(hwnd: HWND) {
     let sel = selection(hwnd);
     let waiting = paths_of(&sel, |k| k == Kind::Waiting);
     let running = paths_of(&sel, |k| k == Kind::Running);
+    let staged: Vec<PathBuf> = paths_of(&sel, |k| k == Kind::Staged);
+    if !staged.is_empty() {
+        STAGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|s| !staged.contains(&s.path));
+    }
     let done: Vec<u64> = sel
         .iter()
-        .filter(|s| !matches!(s.1, Kind::Waiting | Kind::Running))
+        .filter(|s| {
+            matches!(
+                s.1,
+                Kind::Smaller
+                    | Kind::Unchanged
+                    | Kind::Skipped
+                    | Kind::Failed
+                    | Kind::TimedOut
+                    | Kind::Stopped
+            )
+        })
         .map(|s| s.2)
         .collect();
     if !waiting.is_empty() {
@@ -882,24 +1153,40 @@ fn remove(hwnd: HWND) {
     refresh_if_open();
 }
 
-fn retry(hwnd: HWND) {
+fn retry(hwnd: HWND, all: bool) {
     let app = super::app();
-    let sel = selection(hwnd);
-    let rows: Vec<&(PathBuf, Kind, u64, PathBuf)> = sel
-        .iter()
-        .filter(|s| matches!(s.1, Kind::Failed | Kind::Stopped | Kind::Skipped))
-        .collect();
+    let mut sel = selection(hwnd);
+    let can = |s: &Selected| {
+        matches!(
+            s.1,
+            Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped
+        )
+    };
+    // Nothing selected (or nothing retryable in the selection): retry every row that can be.
+    if all || !sel.iter().any(can) {
+        sel = all_rows(hwnd);
+    }
+    let rows: Vec<&Selected> = sel.iter().filter(|s| can(s)).collect();
     let ids: Vec<u64> = rows.iter().map(|s| s.2).collect();
-    let paths: Vec<PathBuf> = rows.iter().map(|s| s.0.clone()).collect();
-    app.progress.clear_finished(Some(&ids));
-    app.start_batch(paths, false, None);
+    // Retrying is the user's decision for these files: skipped ("already processed") ones, ones
+    // over a limit and ones held back for RAM all run anyway, without changing any setting.
+    let paths: Vec<(PathBuf, bool)> = rows.iter().map(|s| (s.0.clone(), true)).collect();
+    app.retry(&ids, &paths);
     refresh_if_open();
 }
 
 fn stop_selected(hwnd: HWND) {
     let app = super::app();
-    let running = paths_of(&selection(hwnd), |k| k == Kind::Running);
-    app.stop_running(&running);
+    let sel = selection(hwnd);
+    let running = paths_of(&sel, |k| k == Kind::Running);
+    let waiting = paths_of(&sel, |k| k == Kind::Waiting);
+    // A waiting item is stopped by taking it out of the queue: it never runs.
+    if !waiting.is_empty() {
+        app.remove_waiting(&waiting);
+    }
+    if !running.is_empty() {
+        app.stop_running(&running);
+    }
     refresh_if_open();
 }
 
@@ -948,13 +1235,156 @@ fn copy_paths(hwnd: HWND) {
     }
 }
 
+fn copy_diagnostics(hwnd: HWND) {
+    let app = super::app();
+    let text: Vec<String> = selection(hwnd)
+        .iter()
+        .map(|s| {
+            if s.8.is_empty() {
+                format!("File: {}", s.0.display())
+            } else {
+                s.8.clone()
+            }
+        })
+        .collect();
+    if !text.is_empty() && clipboard::put_text(app, &text.join("\r\n\r\n")).is_err() {
+        win::info(
+            hwnd,
+            "Could not use the clipboard. Try again.",
+            "MediaCompact",
+        );
+    }
+}
+
+/// Confirms, then moves the given originals to the Recycle Bin after checking both files.
+fn delete_originals(hwnd: HWND, items: Vec<(PathBuf, String, PathBuf, String)>) {
+    if items.is_empty() {
+        return;
+    }
+    let n = items.len();
+    let bytes: u64 = items
+        .iter()
+        .filter_map(|i| std::fs::metadata(&i.0).ok())
+        .map(|m| m.len())
+        .sum();
+    let text = format!(
+        "Move {n} original file{} ({}) to the Recycle Bin?\n\nYou can restore {} from the Recycle Bin until it is emptied. The smaller copies stay where they are.\n\nMediaCompact checks each original and smaller copy against what it saved before moving anything.",
+        if n == 1 { "" } else { "s" },
+        win::human(bytes),
+        if n == 1 { "it" } else { "them" }
+    );
+    if win::message_box(
+        hwnd,
+        &text,
+        "Delete originals",
+        win::MB_YESNO | win::MB_ICONWARNING | MB_DEFBUTTON2,
+    ) != win::IDYES
+    {
+        return;
+    }
+    let app = super::app();
+    let (mut done, mut failed) = (0usize, Vec::new());
+    for (src, sh, out, oh) in items {
+        match app.engine.recycle_original(&src, &sh, &out, &oh) {
+            Ok(()) => done += 1,
+            Err(e) => failed.push(format!("{}: {e}", file_name(&src))),
+        }
+    }
+    let mut msg = format!(
+        "Moved {done} original file{} to the Recycle Bin.",
+        if done == 1 { "" } else { "s" }
+    );
+    if !failed.is_empty() {
+        msg += &format!(
+            "\n\nKept in place because they could not be checked or moved:\n{}",
+            failed
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+    win::info(hwnd, &msg, "Delete originals");
+    refresh_if_open();
+}
+
+/// Confirms, then replaces each original with its verified smaller copy.
+fn replace_originals(hwnd: HWND, items: Vec<(PathBuf, String, PathBuf, String)>) {
+    if items.is_empty() {
+        return;
+    }
+    let n = items.len();
+    let text = format!(
+        "Replace {n} original file{} with the smaller compressed version{}?\n\nThe original full-size file is overwritten and the separate smaller copy is removed. This cannot be undone from the Recycle Bin.\n\nMediaCompact checks both files before replacing anything.",
+        if n == 1 { "" } else { "s" },
+        if n == 1 { "" } else { "s" }
+    );
+    if win::message_box(
+        hwnd,
+        &text,
+        "Replace originals",
+        win::MB_YESNO | win::MB_ICONWARNING | MB_DEFBUTTON2,
+    ) != win::IDYES
+    {
+        return;
+    }
+    let app = super::app();
+    let (mut done, mut failed) = (0usize, Vec::new());
+    for (src, sh, out, oh) in items {
+        match app.engine.replace_original(&src, &sh, &out, &oh) {
+            Ok(()) => done += 1,
+            Err(e) => failed.push(format!("{}: {e}", file_name(&src))),
+        }
+    }
+    let mut msg = format!(
+        "Replaced {done} original file{} with the smaller copy.",
+        if done == 1 { "" } else { "s" }
+    );
+    if !failed.is_empty() {
+        msg += &format!(
+            "\n\nLeft unchanged because they could not be checked or replaced:\n{}",
+            failed
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+    win::info(hwnd, &msg, "Replace originals");
+    refresh_if_open();
+}
+
+/// All finished rows that can have their originals managed.
+fn all_manageable() -> Vec<(PathBuf, String, PathBuf, String)> {
+    let v = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::HashSet::new();
+    v.rows
+        .iter()
+        .filter_map(|r| r.manageable())
+        .filter(|m| seen.insert(m.0.clone()))
+        .collect()
+}
+
 /// The right-click menu for the selection; every action applies to all selected rows.
 fn context_menu(hwnd: HWND, at: POINT) {
     let sel = selection(hwnd);
     let has = |k: Kind| sel.iter().any(|s| s.1 == k);
-    let retry = sel
+    let retry = sel.iter().any(|s| {
+        matches!(
+            s.1,
+            Kind::Failed | Kind::TimedOut | Kind::Stopped | Kind::Skipped
+        )
+    });
+    let has_retryable_row = VIEW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .rows
         .iter()
-        .any(|s| matches!(s.1, Kind::Failed | Kind::Stopped | Kind::Skipped));
+        .any(Row::retryable);
+    let has_output = sel.iter().any(|s| s.4.as_ref().is_some_and(|o| o.exists()));
+    let can_manage = !manageable_of(&sel).is_empty();
     // SAFETY: popup-menu construction; destroyed before returning.
     unsafe {
         let menu = CreatePopupMenu();
@@ -968,15 +1398,50 @@ fn context_menu(hwnd: HWND, at: POINT) {
         };
         let one = sel.len() == 1;
         add(one, CM_OPEN, "Open");
+        add(one, CM_OPEN_ORIGINAL, "Open original");
+        add(has_output, CM_OPEN_COMPRESSED, "Open compressed copy");
         add(one, CM_SHOW, "Show in folder");
+        add(one, CM_PREVIEW, "Preview");
+        add(
+            one && has_output,
+            CM_COMPARE,
+            "Compare original and compressed",
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(has(Kind::Waiting), CM_RUN_NEXT, "Run next");
         add(has(Kind::Waiting), CM_RUN_LAST, "Run last");
-        add(has(Kind::Running), CM_STOP, "Stop");
+        let stop_text = match (has(Kind::Running), has(Kind::Waiting)) {
+            (false, true) => "Stop (do not run)",
+            _ => "Stop",
+        };
+        add(has(Kind::Running) || has(Kind::Waiting), CM_STOP, stop_text);
         add(!sel.is_empty(), CM_REMOVE, "Remove\tDel");
-        add(retry, CM_RETRY, "Retry");
+        let only_stopped =
+            has(Kind::Stopped) && !has(Kind::Failed) && !has(Kind::TimedOut) && !has(Kind::Skipped);
+        add(
+            retry,
+            CM_RETRY,
+            if only_stopped { "Start again" } else { "Retry" },
+        );
+        add(
+            has_retryable_row,
+            CM_RETRY_ALL,
+            "Retry all (skipped, failed and stopped)",
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        add(
+            can_manage,
+            CM_DELETE_ORIGINAL,
+            "Delete original (Recycle Bin)",
+        );
+        add(
+            can_manage,
+            CM_REPLACE_ORIGINAL,
+            "Replace original with compressed",
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(!sel.is_empty(), CM_COPY, "Copy path");
+        add(!sel.is_empty(), CM_COPY_DIAG, "Copy task details");
         add(true, CM_SELECT_ALL, "Select all\tCtrl+A");
         let id = TrackPopupMenu(
             menu,
@@ -1064,19 +1529,68 @@ fn command(hwnd: HWND, id: usize, code: usize) {
         ID_RUN_NEXT | CM_RUN_NEXT => run_next(hwnd, false),
         CM_RUN_LAST => run_next(hwnd, true),
         ID_REMOVE | CM_REMOVE => remove(hwnd),
-        ID_RETRY | CM_RETRY => retry(hwnd),
+        ID_RETRY | CM_RETRY => retry(hwnd, false),
+        CM_RETRY_ALL => retry(hwnd, true),
         CM_STOP => stop_selected(hwnd),
         ID_CLEAR => {
             app.progress.clear_finished(None);
             refresh_if_open();
         }
         CM_OPEN => open_selected(hwnd),
+        CM_OPEN_ORIGINAL => {
+            if let Some(s) = selection(hwnd).first() {
+                win::shell_open(&s.0);
+            }
+        }
+        CM_OPEN_COMPRESSED => {
+            if let Some(s) = selection(hwnd).first() {
+                match s.4.as_ref().filter(|o| o.exists()) {
+                    Some(out) => win::shell_open(out),
+                    None => win::info(
+                        hwnd,
+                        "The compressed copy no longer exists.",
+                        "MediaCompact",
+                    ),
+                }
+            }
+        }
+        CM_PREVIEW => {
+            if let Some(s) = selection(hwnd).first() {
+                preview::open_preview(hwnd, &s.0);
+            }
+        }
+        CM_COMPARE => {
+            if let Some(s) = selection(hwnd).first() {
+                let out = s.4.as_deref().filter(|o| o.exists());
+                preview::open_compare(hwnd, &s.0, out);
+            }
+        }
+        CM_DELETE_ORIGINAL => delete_originals(hwnd, manageable_of(&selection(hwnd))),
+        CM_REPLACE_ORIGINAL => replace_originals(hwnd, manageable_of(&selection(hwnd))),
+        ID_DELETE_ORIGINALS => delete_originals(hwnd, all_manageable()),
+        ID_START => start_staged(hwnd),
+        ID_ADD_FILES => {
+            let files = picker::pick(hwnd, picker::Purpose::CompressFiles, None);
+            if !files.is_empty() {
+                submit_files(app, files);
+                refresh_if_open();
+            }
+        }
+        ID_FOLDERS => compress_ui::open(app, Vec::new()),
+        ID_WATCHED => {
+            let mut pt = POINT { x: 0, y: 0 };
+            // SAFETY: converting a point of our own control.
+            unsafe { ClientToScreen(ctl(hwnd, ID_WATCHED as i32), &mut pt) };
+            tray::show_watched_at(app, hwnd, pt.x, pt.y);
+        }
+        ID_SETTINGS => settings::open(app),
         CM_SHOW => {
             if let Some(s) = selection(hwnd).first() {
                 win::show_in_folder(&s.3);
             }
         }
         CM_COPY => copy_paths(hwnd),
+        CM_COPY_DIAG => copy_diagnostics(hwnd),
         CM_SELECT_ALL => select_all(hwnd),
         x if x == ID_FILTER as usize && code == CBN_SELCHANGE => refresh_if_open(),
         _ => {}
@@ -1117,7 +1631,7 @@ fn custom_draw(list: HWND, cd: &mut NMLVCUSTOMDRAW) -> LRESULT {
                 cd.clrText = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
                 return CDRF_NEWFONT;
             }
-            if row.kind == Kind::Failed {
+            if matches!(row.kind, Kind::Failed | Kind::TimedOut) {
                 cd.clrText = FAIL_TEXT;
                 return CDRF_NEWFONT;
             }
@@ -1205,6 +1719,101 @@ fn draw_running_cell(list: HWND, cd: &NMLVCUSTOMDRAW, row: &Cell, theme: isize, 
     }
 }
 
+/// True for a file extension this app can compress.
+fn is_media(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MEDIA_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Files or folders dropped on the window: files are added as they are, folders are searched
+/// for pictures (sub-folders included) and everything is queued as one batch.
+fn on_drop(hwnd: HWND, app: &App, drop: HDROP) {
+    const MAX_FILES: usize = 100_000;
+    let mut files: Vec<PathBuf> = Vec::new();
+    // SAFETY: the shell gave us this drop handle; DragFinish frees it.
+    unsafe {
+        let n = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+        for i in 0..n.min(1024) {
+            let mut buf = vec![0u16; 2048];
+            let len = DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            if len == 0 || len >= buf.len() {
+                continue;
+            }
+            let p = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+            if p.is_dir() {
+                let rule = crate::config::FolderRule {
+                    recursive: true,
+                    path: p.display().to_string(),
+                    ..crate::config::FolderRule::default()
+                };
+                crate::engine::scan(&rule, &p, &mut files);
+            } else if p.is_file() && is_media(&p) {
+                files.push(p);
+            }
+            if files.len() >= MAX_FILES {
+                break;
+            }
+        }
+        DragFinish(drop);
+    }
+    files.retain(|f| !crate::storage::archive::contains(f));
+    files.sort();
+    files.dedup();
+    files.truncate(MAX_FILES);
+    if files.is_empty() {
+        win::info(
+            hwnd,
+            "No pictures to compress were found in what you dropped. Supported types are PNG, BMP, JPEG and WebP.",
+            "MediaCompact",
+        );
+        return;
+    }
+    submit_files(app, files);
+    refresh_if_open();
+}
+
+/// Compresses `files` right away or stages them until the user presses Start, depending on the
+/// "start on drop" setting.
+fn submit_files(app: &App, files: Vec<PathBuf>) {
+    if app.engine.config().start_on_drop {
+        tray::batches_paused_note(app);
+        app.start_batch_asking(files, false);
+    } else {
+        let mut staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = NEXT_STAGED_ID.load(Ordering::Relaxed);
+        for f in files {
+            if staged.iter().any(|s| s.path == f) {
+                continue;
+            }
+            next += 1;
+            let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+            staged.push(Staged {
+                id: next,
+                path: f,
+                size,
+            });
+        }
+        NEXT_STAGED_ID.store(next, Ordering::Relaxed);
+    }
+}
+
+/// Moves the staged files into the queue.
+fn start_staged(hwnd: HWND) {
+    let files: Vec<PathBuf> = {
+        let mut staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+        staged.drain(..).map(|s| s.path).collect()
+    };
+    if files.is_empty() {
+        return;
+    }
+    let app = super::app();
+    tray::batches_paused_note(app);
+    app.start_batch_asking(files, false);
+    refresh_if_open();
+    let _ = hwnd;
+}
+
 fn notify(hwnd: HWND, lp: LPARAM) -> LRESULT {
     // SAFETY: for WM_NOTIFY, lp points to the NMHDR of the sending control, followed by the
     // notification's own fields for the codes handled here.
@@ -1234,6 +1843,36 @@ fn notify(hwnd: HWND, lp: LPARAM) -> LRESULT {
             let mut pt = POINT { x: 0, y: 0 };
             // SAFETY: plain query.
             unsafe { GetCursorPos(&mut pt) };
+            // Right-click selects the row under the pointer, like Explorer does.
+            let mut local = pt;
+            // SAFETY: converting the cursor point into the list's client area.
+            unsafe { ScreenToClient(list, &mut local) };
+            let mut hit = LVHITTESTINFO {
+                pt: local,
+                ..Default::default()
+            };
+            // SAFETY: list-view hit test reads the struct during the call.
+            let row = unsafe { SendMessageW(list, 0x1012, 0, (&raw mut hit) as isize) };
+            if row >= 0 {
+                // SAFETY: list-view state query on our own control.
+                let selected = unsafe {
+                    SendMessageW(
+                        list,
+                        0x102C,
+                        row as usize,
+                        (LVIS_SELECTED | LVIS_FOCUSED) as isize,
+                    )
+                } as u32;
+                if selected & LVIS_SELECTED == 0 {
+                    set_state(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                    set_state(
+                        list,
+                        row as isize,
+                        LVIS_SELECTED | LVIS_FOCUSED,
+                        LVIS_SELECTED | LVIS_FOCUSED,
+                    );
+                }
+            }
             context_menu(hwnd, pt);
         }
         LVN_KEYDOWN => {
@@ -1261,6 +1900,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_NOTIFY => notify(hwnd, lp),
         WM_TIMER if wp == TIMER => {
             refresh(hwnd);
+            0
+        }
+        WM_DROPFILES => {
+            on_drop(hwnd, super::app(), wp as HDROP);
             0
         }
         WM_SIZE => {

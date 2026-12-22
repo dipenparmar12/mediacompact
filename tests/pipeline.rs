@@ -1,11 +1,12 @@
 use image::codecs::bmp::BmpEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{DynamicImage, ImageEncoder, RgbImage, RgbaImage};
-use mediacompact::compression::{self, Reject};
-use mediacompact::config::{Config, Mode};
+use mediacompact::compression::{self, OutFormat, Reject};
+use mediacompact::config::{Config, Effort, Mode};
 use mediacompact::job::{JobOptions, process_file};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 struct TempDir(PathBuf);
 
@@ -33,6 +34,9 @@ fn test_cfg() -> Config {
     let mut c = Config::default();
     c.eligibility.min_input_kb = 0;
     c.eligibility.min_savings_kb = 0;
+    // These tests exercise the PNG path and expect .png names; Balanced and other profiles
+    // are selected explicitly where tested.
+    c.effort = Effort::Eco;
     c
 }
 
@@ -436,4 +440,76 @@ fn screenshot_style_32_bit_bmp_with_unused_alpha_stays_opaque() {
         image::ColorType::Rgb8,
         "unused alpha must not become transparency"
     );
+}
+
+#[test]
+fn reduced_memory_estimate_counts_forty_bytes_per_pixel() {
+    let mut cfg = test_cfg();
+    cfg.mode = Mode::Reduced;
+    cfg.resources.memory_mb = 50;
+    let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(1000, 1000, image::Rgb([80, 120, 160])));
+    match compression::compress(&naive_png(&img), &cfg) {
+        Err(Reject::Deferred(r)) => assert!(r.contains("memory budget"), "{r}"),
+        other => panic!("expected deferral at 40 bytes per pixel, got {other:?}"),
+    }
+}
+
+#[test]
+fn strict_metadata_verification_compares_chunk_contents_and_order() {
+    use mediacompact::compression::png;
+    let img = DynamicImage::ImageRgb8(rgb_image(600, 400));
+    let base = naive_png(&img);
+    let one = insert_chunk(&base, b"tEXt", b"Comment\0one");
+    let two = insert_chunk(&base, b"tEXt", b"Comment\0two");
+    let a = png::ancillary_chunks(&one).unwrap();
+    let b = png::ancillary_chunks(&two).unwrap();
+    assert!(png::check_ancillary_preserved(&a, &a).is_ok());
+    let err = png::check_ancillary_preserved(&a, &b).unwrap_err();
+    assert!(err.contains("content differs"), "{err}");
+    let missing = png::ancillary_chunks(&base).unwrap();
+    assert!(png::check_ancillary_preserved(&a, &missing).is_err());
+}
+
+#[test]
+fn adaptive_effort_picks_a_format_and_keeps_pixels_exact() {
+    let img = DynamicImage::ImageRgb8(rgb_image(600, 400));
+    let mut cfg = test_cfg();
+    cfg.effort = Effort::Adaptive;
+    let out = compression::compress(&naive_png(&img), &cfg).unwrap();
+    assert_eq!(out.format, OutFormat::Webp);
+    assert_eq!(
+        decode(&out.data).to_rgba16().as_raw(),
+        img.to_rgba16().as_raw()
+    );
+    assert_eq!(Effort::parse("adaptive"), Some(Effort::Adaptive));
+    assert_eq!(Effort::parse("smart"), Some(Effort::Adaptive));
+}
+
+/// Deterministic pseudo-random RGB noise, for the high-entropy classifier test.
+fn noise_image(w: u32, h: u32) -> RgbImage {
+    static SEED: AtomicU32 = AtomicU32::new(0x9E37_79B9);
+    let mut s = SEED.load(Ordering::Relaxed);
+    RgbImage::from_fn(w, h, |_, _| {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        SEED.store(s, Ordering::Relaxed);
+        image::Rgb([s as u8, (s >> 8) as u8, (s >> 16) as u8])
+    })
+}
+
+#[test]
+fn content_analysis_separates_ui_screenshots_from_noise() {
+    use mediacompact::compression::analysis::{ContentClass, analyze};
+    let ui = DynamicImage::ImageRgb8(rgb_image(600, 400));
+    let a = analyze(&ui);
+    assert_eq!(a.class, ContentClass::Screenshot, "{a:?}");
+    assert_eq!(a.effort(), Effort::Balanced);
+    assert!(a.prefer_webp());
+
+    let noise = DynamicImage::ImageRgb8(noise_image(256, 256));
+    let n = analyze(&noise);
+    assert_eq!(n.class, ContentClass::HighEntropy, "{n:?}");
+    assert_eq!(n.effort(), Effort::Eco);
+    assert!(!n.prefer_webp());
 }

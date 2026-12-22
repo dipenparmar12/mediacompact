@@ -6,13 +6,15 @@
 //! an image URL, and is never logged. Bounded retries handle a clipboard locked by another program.
 
 use super::{App, win};
+use crate::config::ClipboardMultiple;
 use crate::queue::{Area, Job, Origin};
 use crate::storage::{index, log};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
@@ -46,6 +48,12 @@ const DATA_FORMAT_NAMES: [&str; 6] = [
 const MAX_TEXT_PROBE: usize = 4 * 1024 * 1024;
 /// Pauses between attempts to open a busy clipboard: 5 tries, about 150 ms in total.
 const OPEN_BACKOFF_MS: [u64; 5] = [10, 20, 40, 80, 0];
+/// Most copied file paths read from one clipboard file drop.
+const MAX_CLIPBOARD_FILES: usize = 10_000;
+
+/// One question at a time, and one prompt per clipboard sequence number.
+static PROMPT_LOCK: Mutex<()> = Mutex::new(());
+static LAST_PROMPT_SEQ: AtomicU32 = AtomicU32::new(0);
 
 fn png_format() -> u32 {
     let name = win::wide("PNG");
@@ -384,13 +392,96 @@ fn capture(app: &Arc<App>, mut seq: u32) {
                 let _ = std::fs::remove_file(&path);
             }
         }
+        return;
     }
-    for f in files.into_iter().take(32) {
-        if crate::cli::has_supported_extension(&f) {
+    let pictures: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|f| crate::cli::has_supported_extension(f))
+        .collect();
+    if pictures.is_empty() {
+        return;
+    }
+    match decide_for_pictures(
+        pictures.len(),
+        cfg.clipboard.multiple_images,
+        cfg.clipboard.multiple_images_ask_max,
+    ) {
+        ClipboardAction::Compress => queue_picture_files(app, pictures),
+        ClipboardAction::Ask => {
+            if ask_to_compress(app, pictures.len(), seq) {
+                log::info(&format!(
+                    "clipboard: compressing {} copied picture(s) after confirmation",
+                    pictures.len()
+                ));
+                queue_picture_files(app, pictures);
+            } else {
+                log::info(&format!(
+                    "clipboard: left {} copied picture(s) unchanged (not confirmed)",
+                    pictures.len()
+                ));
+            }
+        }
+        ClipboardAction::Skip => log::info(&format!(
+            "clipboard: left {} copied picture(s) unchanged; more than 1 picture was copied",
+            pictures.len()
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardAction {
+    /// Compress now: one picture, or the setting says compress automatically.
+    Compress,
+    /// Show a Yes/No prompt first.
+    Ask,
+    /// Do nothing and leave the clipboard alone.
+    Skip,
+}
+
+/// One copied picture is compressed as before. For two or more, follow the setting; with
+/// `Ask`, only small sets prompt so moving many files does not stop the user.
+fn decide_for_pictures(count: usize, setting: ClipboardMultiple, ask_max: u32) -> ClipboardAction {
+    if count <= 1 {
+        return ClipboardAction::Compress;
+    }
+    match setting {
+        ClipboardMultiple::Compress => ClipboardAction::Compress,
+        ClipboardMultiple::Skip => ClipboardAction::Skip,
+        ClipboardMultiple::Ask if count <= ask_max as usize => ClipboardAction::Ask,
+        ClipboardMultiple::Ask => ClipboardAction::Skip,
+    }
+}
+
+fn queue_picture_files(app: &Arc<App>, pictures: Vec<PathBuf>) {
+    if pictures.len() == 1 {
+        if let Some(f) = pictures.into_iter().next() {
             app.queue
                 .push(Job::new(f, Origin::Manual, Duration::from_millis(200)));
         }
+        return;
     }
+    let total = pictures.len();
+    let accepted = app.start_batch(pictures, false, None);
+    log::info(&format!(
+        "clipboard: queued {accepted} of {total} copied picture(s)"
+    ));
+}
+
+fn ask_to_compress(app: &Arc<App>, count: usize, seq: u32) -> bool {
+    let _guard = PROMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if seq != 0 && LAST_PROMPT_SEQ.load(Ordering::Relaxed) == seq {
+        return false;
+    }
+    LAST_PROMPT_SEQ.store(seq, Ordering::Relaxed);
+    let text = format!(
+        "You copied {count} pictures.\n\nMediaCompact did not start automatically because you may only be moving them.\n\nPress Yes to compress these pictures now, or No to keep them unchanged."
+    );
+    win::message_box(
+        app.hwnd() as HWND,
+        &text,
+        "MediaCompact",
+        win::MB_YESNO | win::MB_ICONQUESTION | win::MB_SETFOREGROUND,
+    ) == win::IDYES
 }
 
 fn read_file_list() -> Vec<PathBuf> {
@@ -402,7 +493,7 @@ fn read_file_list() -> Vec<PathBuf> {
         }
         let drop = h as HDROP;
         let n = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
-        (0..n.min(64))
+        (0..n.min(MAX_CLIPBOARD_FILES as u32))
             .filter_map(|i| {
                 let mut buf = vec![0u16; 1024];
                 let len = DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) as usize;
@@ -578,7 +669,10 @@ pub fn replace_image(
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_tabular, utf16_text};
+    use super::{
+        ClipboardAction, ClipboardAction::*, decide_for_pictures, looks_tabular, utf16_text,
+    };
+    use crate::config::ClipboardMultiple;
 
     #[test]
     fn spreadsheet_cells_are_tabular() {
@@ -593,6 +687,42 @@ mod tests {
         assert!(!looks_tabular("42\r\n"));
         assert!(!looks_tabular(""));
         assert!(!looks_tabular("caption\r\n\r\n  \r\n"));
+    }
+
+    #[test]
+    fn single_picture_is_compressed_automatically() {
+        assert_eq!(decide_for_pictures(1, ClipboardMultiple::Ask, 3), Compress);
+        assert_eq!(decide_for_pictures(1, ClipboardMultiple::Skip, 3), Compress);
+    }
+
+    #[test]
+    fn several_pictures_ask_only_for_small_sets() {
+        assert_eq!(decide_for_pictures(2, ClipboardMultiple::Ask, 3), Ask);
+        assert_eq!(decide_for_pictures(3, ClipboardMultiple::Ask, 3), Ask);
+        assert_eq!(
+            decide_for_pictures(4, ClipboardMultiple::Ask, 3),
+            ClipboardAction::Skip
+        );
+        assert_eq!(
+            decide_for_pictures(50, ClipboardMultiple::Ask, 3),
+            ClipboardAction::Skip
+        );
+    }
+
+    #[test]
+    fn skip_and_compress_settings_apply_to_several_pictures() {
+        assert_eq!(
+            decide_for_pictures(2, ClipboardMultiple::Skip, 3),
+            ClipboardAction::Skip
+        );
+        assert_eq!(
+            decide_for_pictures(2, ClipboardMultiple::Compress, 3),
+            Compress
+        );
+        assert_eq!(
+            decide_for_pictures(50, ClipboardMultiple::Compress, 3),
+            Compress
+        );
     }
 
     #[test]

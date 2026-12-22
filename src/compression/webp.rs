@@ -104,7 +104,7 @@ pub fn encode_lossless(img: &DynamicImage, effort: Effort) -> Result<Vec<u8>, St
     cfg.method = effort.webp_method();
     cfg.quality = match effort {
         Effort::Eco => 60.0,
-        Effort::Balanced => 80.0,
+        Effort::Balanced | Effort::Adaptive => 80.0,
         Effort::Maximum => 100.0,
     };
     let (w, h) = (img.width(), img.height());

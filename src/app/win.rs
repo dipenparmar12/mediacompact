@@ -40,6 +40,7 @@ pub const MB_YESNO: u32 = 4;
 pub const MB_ICONINFORMATION: u32 = 0x40;
 pub const MB_ICONWARNING: u32 = 0x30;
 pub const MB_ICONQUESTION: u32 = 0x20;
+pub const MB_SETFOREGROUND: u32 = 0x0001_0000;
 pub const IDYES: i32 = 6;
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // the handle is only handed to Win32

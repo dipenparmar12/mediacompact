@@ -78,7 +78,7 @@ fn worker_timeout_memory_limit_and_cancellation() {
     unsafe { std::env::set_var("MEDIACOMPACT_TEST_WORKER_SLEEP_MS", "60000") };
     let started = Instant::now();
     let r = worker::run(&request(&src, 1, 128), &registry);
-    assert_eq!(r.status, "error");
+    assert_eq!(r.status, "timed_out", "{r:?}");
     assert!(
         r.reason.as_deref().unwrap().contains("timed out"),
         "{:?}",
@@ -119,18 +119,30 @@ fn worker_timeout_memory_limit_and_cancellation() {
     );
 
     // 4. Stopping one file (the progress window's Stop) stops only that file's worker.
+    //    The worker polls the cancel event and ends on its own within the 3 s grace time.
+    unsafe { std::env::remove_var("MEDIACOMPACT_TEST_WORKER_SLEEP_MS") };
+    unsafe { std::env::set_var("MEDIACOMPACT_TEST_WORKER_COOP_SLEEP_MS", "60000") };
     let reg = registry.clone();
     let req = request(&src, 30, 128);
     let t = std::thread::spawn(move || worker::run(&req, &reg));
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!registry.cancel(Path::new("D:\\not\\running.png")));
+    let started = Instant::now();
     assert!(
         registry.cancel(&src),
         "the running file's worker is found by its path"
     );
     let r = t.join().unwrap();
     assert_eq!(r.status, "cancelled", "{r:?}");
-    unsafe { std::env::remove_var("MEDIACOMPACT_TEST_WORKER_SLEEP_MS") };
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cooperative stop did not need the grace kill: {:?}",
+        started.elapsed()
+    );
+    let ms = r.cancel_ms.expect("stop duration recorded");
+    assert!(ms < 2500, "stop took {ms} ms");
+    assert!(r.duration_ms.is_some());
+    unsafe { std::env::remove_var("MEDIACOMPACT_TEST_WORKER_COOP_SLEEP_MS") };
 
     // The original is intact and no half-written temp files remain.
     assert_eq!(leftovers(&dir), 0);

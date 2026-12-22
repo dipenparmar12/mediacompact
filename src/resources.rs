@@ -53,6 +53,42 @@ pub fn decide(cfg: &Config, s: &Snapshot, need_disk_mb: u64) -> Decision {
     }
 }
 
+/// How many jobs may run at the same time, from the configured workers and a resource snapshot.
+/// It never exceeds the configured number and never drops below one. Pure so it can be tested.
+pub fn decide_parallel(cfg: &Config, s: &Snapshot) -> usize {
+    let configured = cfg.resources.workers.max(1) as usize;
+    if configured == 1 {
+        return 1;
+    }
+    let mut limit = configured;
+    // Low memory: leave the computer room to work.
+    let floor = u64::from(cfg.resources.min_free_ram_mb).max(1);
+    if s.free_ram_mb < floor.saturating_mul(2) {
+        limit = 1;
+    } else if s.free_ram_mb < floor.saturating_mul(4) {
+        limit = limit.min((configured / 2).max(1));
+    }
+    // Busy CPU: scale down before the governor has to defer jobs completely.
+    let defer = cfg.resources.cpu_defer_percent;
+    if s.cpu_percent >= defer {
+        limit = 1;
+    } else if s.cpu_percent > defer * 3 / 4 {
+        limit = limit.min(configured.saturating_sub(1).max(1));
+    }
+    limit.clamp(1, configured)
+}
+
+/// The live parallel limit, from RAM, CPU and power state (no disk probe).
+#[cfg(windows)]
+pub fn live_parallel_limit(cfg: &Config) -> usize {
+    decide_parallel(cfg, &win::light_snapshot())
+}
+
+#[cfg(not(windows))]
+pub fn live_parallel_limit(cfg: &Config) -> usize {
+    cfg.resources.workers.max(1) as usize
+}
+
 #[cfg(windows)]
 pub use win::snapshot;
 
@@ -163,13 +199,20 @@ mod win {
     }
 
     pub fn snapshot(dest_dir: &Path) -> Snapshot {
+        let mut s = light_snapshot();
+        s.free_disk_mb = free_disk_mb(dest_dir);
+        s
+    }
+
+    /// RAM, CPU and power only; used to scale parallel workers without touching the disk.
+    pub fn light_snapshot() -> Snapshot {
         // SAFETY: plain out-struct.
         let mut p: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
         let have_power = unsafe { GetSystemPowerStatus(&mut p) } != 0;
         Snapshot {
             free_ram_mb: free_ram_mb(),
             cpu_percent: cpu_percent(),
-            free_disk_mb: free_disk_mb(dest_dir),
+            free_disk_mb: u64::MAX,
             battery_saver: have_power && p.SystemStatusFlag & 1 != 0,
             on_battery: have_power && p.ACLineStatus == 0,
         }

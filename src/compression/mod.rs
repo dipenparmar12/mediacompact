@@ -4,6 +4,7 @@
 //! `compress` never touches the filesystem: it takes the source bytes and returns a verified
 //! candidate, or the reason no output should be produced.
 
+pub mod analysis;
 pub mod jpeg;
 pub mod png;
 pub mod quant;
@@ -11,9 +12,21 @@ pub mod reduced;
 pub mod verifier;
 pub mod webp;
 
-use crate::config::{Config, Format, Mode};
+use crate::config::{Config, Effort, Format, Mode};
 use image::{ColorType, DynamicImage, ImageEncoder, ImageFormat};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Called by the worker's cancel-event monitor; stages check it between steps.
+pub fn request_cancel() {
+    CANCELLED.store(true, Ordering::Relaxed);
+}
+
+pub fn is_cancelled() -> bool {
+    CANCELLED.load(Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reject {
@@ -23,6 +36,8 @@ pub enum Reject {
     Deferred(String),
     /// Malformed input, internal error or failed verification.
     Failed(String),
+    /// The user stopped this job; no output is published.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +150,9 @@ pub fn compress(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
 }
 
 fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
+    if is_cancelled() {
+        return Err(Reject::Cancelled);
+    }
     let e = &cfg.eligibility;
     let len = input.len() as u64;
     if len < u64::from(e.min_input_kb) * 1024 {
@@ -151,13 +169,14 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
     }
     let kind =
         sniff(input).ok_or_else(|| Reject::Skipped("not a PNG, BMP, JPEG or WebP file".into()))?;
-    let formats = plan(kind, cfg)?;
+    let mut formats = plan(kind, cfg)?;
     let strict = cfg.mode == Mode::StrictLossless;
 
     let mut src_chunks = None;
     match kind {
         Kind::Png => {
-            let chunks = png::chunk_types(input).map_err(Reject::Failed)?;
+            let chunks = png::chunk_types(input)
+                .map_err(|e| Reject::Failed(format!("corrupted or incomplete PNG: {e}")))?;
             if png::is_animated(&chunks) {
                 return Err(Reject::Skipped(
                     "animated PNG: frame and timing verification is not implemented".into(),
@@ -171,7 +190,8 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
             ));
         }
         Kind::Webp => {
-            let info = webp::inspect(input).map_err(Reject::Failed)?;
+            let info = webp::inspect(input)
+                .map_err(|e| Reject::Failed(format!("corrupted or incomplete WebP: {e}")))?;
             match info.kind {
                 webp::Kind::Lossy if cfg.mode != Mode::Reduced => {
                     return Err(Reject::Skipped(
@@ -195,7 +215,13 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
         Kind::Bmp | Kind::Jpeg => {}
     }
 
+    if is_cancelled() {
+        return Err(Reject::Cancelled);
+    }
     let img = verifier::decode_checked(input, image_format(kind), cfg)?;
+    if is_cancelled() {
+        return Err(Reject::Cancelled);
+    }
     if cfg.mode == Mode::AiOptimized {
         return compress_ai(img, len, cfg);
     }
@@ -236,6 +262,42 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
     }
     let source = verifier::fingerprint(&img, cfg.mode);
     let timeout = Duration::from_secs(u64::from(cfg.resources.timeout_seconds));
+    let compress_start = Instant::now();
+    let deadline = compress_start + timeout;
+
+    // Adaptive picks one content-appropriate effort and format instead of trying every option.
+    let mut effort = cfg.effort;
+    let adaptive = cfg.effort == Effort::Adaptive;
+    if adaptive {
+        let a = analysis::analyze(&img);
+        effort = a.effort();
+        if formats.len() > 1 {
+            if a.prefer_webp() && formats.contains(&OutFormat::Webp) {
+                // Try WebP first; keep PNG as a fallback in case WebP is not applicable.
+                formats = vec![OutFormat::Webp, OutFormat::Png];
+            } else {
+                // Skip the expensive WebP attempt; optimize PNG only.
+                formats = vec![OutFormat::Png];
+            }
+        }
+    }
+    // Very large pictures get a cheaper plan so one slow file cannot hold a worker for long:
+    // one format only, and Maximum is reduced to Balanced above 8 MP. Quality and losslessness
+    // are not changed by this.
+    if cfg.mode != Mode::Reduced {
+        let pixels = u64::from(img.width()) * u64::from(img.height());
+        let huge = pixels > 20_000_000 || len > 20 * 1024 * 1024;
+        let large = pixels > 8_000_000 || len > 8 * 1024 * 1024;
+        if huge {
+            formats.truncate(1);
+            effort = Effort::Eco;
+        } else if large {
+            formats.truncate(1);
+            if effort == Effort::Maximum {
+                effort = Effort::Balanced;
+            }
+        }
+    }
 
     // First pass, while the decoded image is alive: produce bytes that need pixels.
     // `png_in` is a PNG to hand to the optimizer; `webp_out` a finished WebP candidate.
@@ -248,24 +310,39 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
         });
     }
     if formats.contains(&OutFormat::Webp) {
-        webp_out = Some(webp_candidate(&img, &src_chunks, strict, cfg));
+        webp_out = Some(webp_candidate(&img, &src_chunks, strict, cfg, effort));
     }
     drop(img);
 
     let mut best: Option<(Vec<u8>, OutFormat)> = None;
     let mut last_err: Option<Reject> = None;
     for fmt in formats {
+        if is_cancelled() {
+            return Err(Reject::Cancelled);
+        }
+        // After one good candidate, do not spend the rest of the time budget on a second format.
+        if best.is_some() && Instant::now() >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let produced = match fmt {
             OutFormat::Png => {
-                let png_in = png_in.as_deref().unwrap_or_default();
-                png::optimize(png_in, cfg.effort, cfg.mode, timeout).map_err(Reject::Failed)
+                if remaining.is_zero() {
+                    Err(Reject::Failed("timeout budget used up".into()))
+                } else {
+                    let png_in = png_in.as_deref().unwrap_or_default();
+                    png::optimize(png_in, effort, cfg.mode, remaining).map_err(Reject::Failed)
+                }
             }
             OutFormat::Webp => webp_out
                 .take()
                 .unwrap_or(Err("no WebP candidate".into()))
                 .map_err(Reject::Skipped),
-            OutFormat::Jpeg => jpeg::optimize(input, cfg.effort).map_err(Reject::Failed),
+            OutFormat::Jpeg => jpeg::optimize(input, effort).map_err(Reject::Failed),
         };
+        if is_cancelled() {
+            return Err(Reject::Cancelled);
+        }
         let data = match produced {
             Ok(d) => d,
             Err(r) => {
@@ -277,9 +354,18 @@ fn compress_inner(input: &[u8], cfg: &Config) -> Result<Compressed, Reject> {
         if best.as_ref().is_some_and(|(b, _)| data.len() >= b.len()) || data.len() as u64 >= len {
             continue;
         }
+        if is_cancelled() {
+            return Err(Reject::Cancelled);
+        }
         let verified = verify(&data, fmt, &source, &src_chunks, input, cfg);
         match verified {
-            Ok(()) => best = Some((data, fmt)),
+            Ok(()) => {
+                best = Some((data, fmt));
+                // Adaptive stops at the first valid candidate instead of paying for a second pass.
+                if adaptive {
+                    break;
+                }
+            }
             Err(r) => last_err = Some(r),
         }
     }
@@ -336,9 +422,15 @@ fn compress_ai(img: DynamicImage, len: u64, cfg: &Config) -> Result<Compressed, 
     let expected = verifier::fingerprint(&small, Mode::PixelLossless);
     let png_in = encode_png(&small).map_err(Reject::Failed)?;
     drop(small);
+    if is_cancelled() {
+        return Err(Reject::Cancelled);
+    }
     let timeout = Duration::from_secs(u64::from(cfg.resources.timeout_seconds));
     let data =
         png::optimize(&png_in, cfg.effort, Mode::PixelLossless, timeout).map_err(Reject::Failed)?;
+    if is_cancelled() {
+        return Err(Reject::Cancelled);
+    }
     let e = &cfg.eligibility;
     let min_saved = (len * u64::from(e.min_savings_percent))
         .div_ceil(100)
@@ -380,6 +472,7 @@ fn webp_candidate(
     src_chunks: &Option<Vec<[u8; 4]>>,
     strict: bool,
     cfg: &Config,
+    effort: Effort,
 ) -> Result<Vec<u8>, String> {
     if !matches!(img.color(), ColorType::Rgb8 | ColorType::Rgba8) {
         return Err("WebP stores only 8-bit RGB or RGBA".into());
@@ -391,7 +484,8 @@ fn webp_candidate(
     {
         return Err("PNG metadata cannot be preserved in WebP".into());
     }
-    webp::encode_lossless(img, cfg.effort)
+    let _ = cfg;
+    webp::encode_lossless(img, effort)
 }
 
 /// Decodes the candidate independently and requires identical pixels (and, in strict mode,
@@ -414,9 +508,10 @@ fn verify(
         return Ok(());
     }
     match (fmt, src_chunks) {
-        (OutFormat::Png, Some(src)) => {
-            let out = png::chunk_types(data).map_err(Reject::Failed)?;
-            png::check_ancillary_preserved(src, &out).map_err(Reject::Failed)
+        (OutFormat::Png, Some(_)) => {
+            let src = png::ancillary_chunks(input).map_err(Reject::Failed)?;
+            let out = png::ancillary_chunks(data).map_err(Reject::Failed)?;
+            png::check_ancillary_preserved(&src, &out).map_err(Reject::Failed)
         }
         (OutFormat::Jpeg, _) => {
             let a = jpeg::metadata_segments(input).map_err(Reject::Failed)?;

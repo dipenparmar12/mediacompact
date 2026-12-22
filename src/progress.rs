@@ -25,12 +25,20 @@ pub enum Outcome {
         output: Option<PathBuf>,
         /// A warning that came with the result (for example: the original could not be moved).
         note: Option<String>,
+        /// Hashes reported by the worker: used to check the source and copy before they are
+        /// deleted, replaced or replaced in place from the progress window.
+        source_hash: Option<String>,
+        output_hash: Option<String>,
+        /// The worker checked the copy against the source.
+        verified: bool,
     },
     /// Nothing smaller was possible, or the file was already done.
     Unchanged(String),
     /// Not processed, for a reason that is not a fault (unsupported, excluded, too small).
     Skipped(String),
     Failed(String),
+    /// The worker did not finish within its time limit and was stopped.
+    TimedOut(String),
     /// Stopped by the user while it was running.
     Cancelled,
 }
@@ -44,8 +52,16 @@ impl Outcome {
                 after: r.output_bytes.unwrap_or(0),
                 output: r.output.as_ref().map(PathBuf::from),
                 note: r.reason.clone().filter(|n| !n.is_empty()),
+                source_hash: r.source_hash.clone(),
+                output_hash: r.output_hash.clone(),
+                verified: r.verified,
             },
             "cancelled" => Outcome::Cancelled,
+            "timed_out" => Outcome::TimedOut(if reason.is_empty() {
+                "timed out".into()
+            } else {
+                reason
+            }),
             "error" => Outcome::Failed(if reason.is_empty() {
                 "failed".into()
             } else {
@@ -58,7 +74,7 @@ impl Outcome {
     }
 
     pub fn is_problem(&self) -> bool {
-        matches!(self, Outcome::Failed(_))
+        matches!(self, Outcome::Failed(_) | Outcome::TimedOut(_))
     }
 }
 
@@ -89,6 +105,8 @@ pub struct Item {
     pub stop_requested: bool,
     /// The user removed it while it was running: its row goes once it has stopped.
     pub remove_when_done: bool,
+    /// Diagnosis text for Copy task details (empty while waiting/running).
+    pub diagnostic: String,
 }
 
 impl Item {
@@ -124,6 +142,7 @@ pub struct Totals {
     pub unchanged: usize,
     pub skipped: usize,
     pub failed: usize,
+    pub timed_out: usize,
     pub cancelled: usize,
     pub bytes_before: u64,
     pub bytes_after: u64,
@@ -175,6 +194,9 @@ struct Inner {
     /// The newest finished items, kept apart from the list so that clearing the list (or a new
     /// batch replacing it) leaves the tray's Recent menu alone.
     recent: std::collections::VecDeque<Item>,
+    /// Finished rows taken back for a retry whose new item has not arrived yet: they keep the
+    /// batch totals and the other results instead of starting a new batch.
+    reopened: usize,
 }
 
 const RECENT: usize = 10;
@@ -192,7 +214,7 @@ impl Inner {
     fn find_open(&mut self, path: &Path) -> Option<&mut Item> {
         self.items
             .iter_mut()
-            .find(|i| i.path == path && !i.is_done())
+            .find(|i| crate::queue::same_path(&i.path, path) && !i.is_done())
     }
 
     fn trim_finished(&mut self) {
@@ -241,7 +263,11 @@ impl Tracker {
             if s.find_open(path).is_some() {
                 return;
             }
-            if s.idle() {
+            let reopening = s.reopened > 0;
+            s.reopened = s.reopened.saturating_sub(1);
+            if reopening && s.idle() {
+                s.batch_end = None; // the batch carries on
+            } else if s.idle() {
                 s.batch = Totals::default();
                 s.batch_start = Some(Instant::now());
                 s.batch_end = None;
@@ -265,6 +291,7 @@ impl Tracker {
                 state: State::Waiting,
                 stop_requested: false,
                 remove_when_done: false,
+                diagnostic: String::new(),
             });
         });
     }
@@ -291,7 +318,8 @@ impl Tracker {
     pub fn removed(&self, path: &Path) {
         self.with(|s| {
             let before = s.items.len();
-            s.items.retain(|i| !(i.path == path && i.is_waiting()));
+            s.items
+                .retain(|i| !(crate::queue::same_path(&i.path, path) && i.is_waiting()));
             if s.items.len() < before {
                 s.batch.total = s.batch.total.saturating_sub(1);
                 if s.idle() {
@@ -324,7 +352,11 @@ impl Tracker {
     pub fn finished(&self, path: &Path, report: &Report) {
         let outcome = Outcome::from_report(report);
         self.with(|s| {
-            let Some(pos) = s.items.iter().position(|i| i.path == path && !i.is_done()) else {
+            let Some(pos) = s
+                .items
+                .iter()
+                .position(|i| crate::queue::same_path(&i.path, path) && !i.is_done())
+            else {
                 return;
             };
             let mut item = s.items.remove(pos);
@@ -343,6 +375,7 @@ impl Tracker {
                 Outcome::Unchanged(_) => b.unchanged += 1,
                 Outcome::Skipped(_) => b.skipped += 1,
                 Outcome::Failed(_) => b.failed += 1,
+                Outcome::TimedOut(_) => b.timed_out += 1,
                 Outcome::Cancelled => b.cancelled += 1,
             }
             if outcome.is_problem() {
@@ -351,6 +384,7 @@ impl Tracker {
             } else if !matches!(outcome, Outcome::Cancelled) {
                 s.failures_in_a_row = 0;
             }
+            item.diagnostic = report.diagnostic_text();
             item.state = State::Done { outcome, took };
             s.recent.push_back(item.clone());
             if s.recent.len() > RECENT {
@@ -366,6 +400,38 @@ impl Tracker {
         });
     }
 
+    /// Takes finished rows back for a retry: they leave the list and the batch counts, and the
+    /// next items queued join the same batch (other results stay). Call `reopen_done` after.
+    pub fn reopen(&self, ids: &[u64]) {
+        self.with(|s| {
+            let gone: Vec<Outcome> = s
+                .items
+                .iter()
+                .filter(|i| ids.contains(&i.id))
+                .filter_map(|i| i.outcome().cloned())
+                .collect();
+            s.items.retain(|i| !(ids.contains(&i.id) && i.is_done()));
+            let b = &mut s.batch;
+            for o in &gone {
+                b.total = b.total.saturating_sub(1);
+                b.finished = b.finished.saturating_sub(1);
+                let counter = match o {
+                    Outcome::Smaller { .. } => &mut b.smaller,
+                    Outcome::Unchanged(_) => &mut b.unchanged,
+                    Outcome::Skipped(_) => &mut b.skipped,
+                    Outcome::Failed(_) => &mut b.failed,
+                    Outcome::TimedOut(_) => &mut b.timed_out,
+                    Outcome::Cancelled => &mut b.cancelled,
+                };
+                *counter = counter.saturating_sub(1);
+            }
+            s.reopened = gone.len();
+        });
+    }
+    /// The retry has queued what it could: nothing is left to join the old batch.
+    pub fn reopen_done(&self) {
+        self.with(|s| s.reopened = 0);
+    }
     /// Removes finished rows (all, or only the given ids).
     pub fn clear_finished(&self, ids: Option<&[u64]>) {
         self.with(|s| {

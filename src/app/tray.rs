@@ -1,8 +1,9 @@
 //! The hidden main window, tray icon and context menu.
 
 use super::{
-    App, TrayState, WM_BALLOON, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE, WM_TRAY, clipboard,
-    compress_ui, icon, picker, progress_ui, settings, toast, win,
+    App, TrayState, WM_BALLOON, WM_CONTEXT_OPTIONS, WM_EXIT, WM_RELOADED, WM_SETTINGS, WM_STATE,
+    WM_TRAY, clipboard, compress_ui, context_ui, icon, picker, preview, progress_ui, settings,
+    toast, win,
 };
 use crate::config::parse_hotkey;
 use crate::queue::{Area, Hold};
@@ -25,9 +26,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, HMENU, MF_DISABLED, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLIPBOARDUPDATE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 
 /// Resumes everything that is paused.
@@ -67,6 +69,7 @@ const WATCHED_MAX: usize = 40;
 const ID_WATCHED_END: usize = ID_WATCHED_BASE + WATCHED_MAX;
 const ID_WATCH_ADD: usize = 1011;
 const ID_WATCH_MANAGE: usize = 1012;
+const ID_STOP_ALL: usize = 1013;
 const HOTKEY_ID: i32 = 1;
 const MOD_NOREPEAT: u32 = 0x4000;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
@@ -256,6 +259,17 @@ fn show_menu(app: &Arc<App>) {
             item(MF_STRING, ID_RESUME, "Resume");
         }
         item(MF_POPUP, pause_menu(app) as usize, "Pause");
+        // Stopping must not depend on the progress window being open.
+        let busy = q.queued + q.in_flight > 0;
+        item(
+            if busy {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED | MF_DISABLED
+            },
+            ID_STOP_ALL,
+            "Stop all compression...",
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         item(MF_STRING, ID_FILE, "Compress Files...");
         item(MF_STRING, ID_FOLDER, "Compress Folders...");
@@ -481,6 +495,30 @@ unsafe fn watched_menu(app: &App) -> HMENU {
     }
 }
 
+/// Shows the Watched Folders menu at a screen point (used by the progress window's quick
+/// access button). The chosen command runs the same way as from the tray menu.
+pub(super) fn show_watched_at(app: &Arc<App>, hwnd: HWND, x: i32, y: i32) {
+    // SAFETY: standard popup-menu handling for our own window; the menu is destroyed here.
+    unsafe {
+        let menu = watched_menu(app);
+        SetForegroundWindow(hwnd);
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            x,
+            y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        if id > 0 {
+            on_command(app, id as usize);
+        }
+    }
+}
+
 /// Adds or removes a watched folder and saves the settings file at once.
 fn change_watched(app: &Arc<App>, change: impl FnOnce(&mut Vec<crate::config::FolderRule>)) {
     let mut cfg = (*app.engine.config()).clone();
@@ -532,6 +570,12 @@ fn on_command(app: &Arc<App>, id: usize) {
             pause_command(app, id);
         }
         ID_PROGRESS => progress_ui::open(app),
+        ID_STOP_ALL => {
+            let text = "Stop all compression now?\n\nThe pictures being compressed are stopped and the waiting ones are removed from the list. Pictures already compressed are kept, and watched folders and the clipboard keep working.\n\nTo stop for a while instead, use Pause.";
+            if win::ask(hwnd, text, "Stop all") {
+                app.stop_all();
+            }
+        }
         x if (ID_RECENT_BASE..ID_RECENT_BASE + RECENT_COUNT).contains(&x) => {
             let recent = recent_items(app);
             if let Some((_, path)) = recent.get(x - ID_RECENT_BASE) {
@@ -542,7 +586,7 @@ fn on_command(app: &Arc<App>, id: usize) {
             let files = picker::pick(hwnd, picker::Purpose::CompressFiles, None);
             if !files.is_empty() {
                 batches_paused_note(app);
-                app.start_batch(files, true, None);
+                app.start_batch_asking(files, true);
             }
         }
         ID_FOLDER => compress_ui::open(app, Vec::new()),
@@ -628,6 +672,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_SETTINGS => {
             settings::open(app);
+            0
+        }
+        WM_CONTEXT_OPTIONS => {
+            if let Some(paths) = app.take_pending_context() {
+                context_ui::open(app, paths);
+            }
             0
         }
         WM_RELOADED => {
@@ -734,6 +784,8 @@ pub fn run(app: &Arc<App>) -> i32 {
             if !settings::pre_translate(&msg)
                 && !progress_ui::pre_translate(&msg)
                 && !compress_ui::pre_translate(&msg)
+                && !preview::pre_translate(&msg)
+                && !context_ui::pre_translate(&msg)
             {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
